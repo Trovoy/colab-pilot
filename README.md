@@ -160,6 +160,29 @@ cd /opt/colab-pilot
 
 ---
 
+## Telegram Bot 配置与常用指令（可选）
+
+Bot 仅响应绑定的**单个私聊用户 ID**，无需配置 Webhook（内置长轮询）。
+
+1. **创建专属 Bot**：在 Telegram 找 `@BotFather` 发送 `/newbot`，获取 Bot Token（切勿与其他服务共用同一个 Token）。
+2. **获取数字 User ID**：给 `@userinfobot` 或 `@raw_data_bot` 发消息，记录自己的纯数字 `id`。
+3. **写入配置**：运行 `./deploy/install.sh` 时按提示填入 User ID 与隐藏输入 Token（或写入 `.env` 的 `PILOT_TELEGRAM_USER_ID` 与 `secrets/telegram.key`），可按需在 `.env` 中通过 `PILOT_TIMEZONE` 设置时区（默认 `Asia/Taipei`）。
+4. **启用轮询**：登录 Web 后台进入 **Telegram** 页，手动打开总开关并点击 **发送测试消息** 验证（关闭状态不会轮询）。
+
+| 指令 | 说明 |
+| --- | --- |
+| `/status` · `/balance` | 查看余额、当前速率、排队任务与运行实例状态 |
+| `/auto` · `/g4` · `/h100` · `/a100` | 按默认顺位或指定型号发起自动抢卡 |
+| `/a100 6h` · `/auto 08:00` | 指定单次任务的排队时长或截止时刻（支持 `PILOT_TIMEZONE`） |
+| `/wait 3h` · `/wait 21:30` | 在排队中动态延长或修改截止时间（也可直接点进度卡片按钮） |
+| `/cancel` | 取消当前排队中的申请任务 |
+| `/extend 10` · `/stop` | 延长 Pilot 自有实例运行时长（分钟）或立即释放停机 |
+| 卡片内联按钮 | 抢卡成功后直接点击 **接管（Claim）**、**延时** 或 **停止** |
+
+> 注：只读模式（`PILOT_COLAB_ALLOW_ALLOCATE=false`）仅开放 `/help`、`/status`、`/balance`；`/deploy` 指令目前仅在 `mock` 模式可用。
+
+---
+
 ## 开发与测试
 
 ```bash
