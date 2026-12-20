@@ -207,3 +207,15 @@ npm run build
 核心上游依赖及参考：
 - [google-colab-cli](https://github.com/googlecolab/google-colab-cli) — Apache-2.0
 - [FastAPI](https://github.com/fastapi/fastapi) / [React](https://github.com/facebook/react) / [aiogram](https://github.com/aiogram/aiogram) 等详见 [backend/requirements.txt](backend/requirements.txt) 与 [frontend/package.json](frontend/package.json)
+
+---
+
+## Star History
+
+<a href="https://www.star-history.com/#Trovoy/colab-pilot&Date">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Trovoy/colab-pilot&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Trovoy/colab-pilot&type=Date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=Trovoy/colab-pilot&type=Date" />
+ </picture>
+</a>
