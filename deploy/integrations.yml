@@ -1,0 +1,9 @@
+services:
+  backend:
+    volumes:
+      - type: bind
+        source: ./secrets
+        target: /run/pilot
+        read_only: true
+        bind:
+          create_host_path: false

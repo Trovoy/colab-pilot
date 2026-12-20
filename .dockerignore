@@ -1,0 +1,12 @@
+**
+!backend/
+!backend/*.py
+backend/test_*.py
+!backend/migrations/
+!backend/migrations/env.py
+!backend/migrations/versions/
+!backend/migrations/versions/*.py
+**/__pycache__/
+!backend/requirements.txt
+!deploy/
+!deploy/Dockerfile

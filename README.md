@@ -1,0 +1,209 @@
+<p align="center">
+  <img src="assets/icon.svg" width="64" height="64" alt="Colab Pilot">
+</p>
+
+<h1 align="center">Colab Pilot</h1>
+
+<p align="center">
+  自托管的 Google Colab GPU 调度、实例管理、止损保护与 Telegram 远程控制面板
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0"></a>
+  <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB.svg" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/React-19-61DAFB.svg" alt="React 19">
+  <img src="https://img.shields.io/badge/Contract-v0.7.0-2563EB.svg" alt="API Contract v0.7.0">
+</p>
+
+---
+
+> **合规与免责声明**
+>
+> 本项目是独立的开源自托管工具，**与 Google 或 Google Colab 无任何官方关联或背书**。
+> 使用前请务必遵守 [Google Colab 服务条款](https://research.google.com/colaboratory/tos_v6.html) 与 [FAQ](https://research.google.com/colaboratory/faq.html)。本项目**不支持也不鼓励**绕过配额限制、脚本保活、多账号轮换或向公网提供公共服务。付费订阅不保证特定 GPU 型号容量，产生的 Compute Units（CU）费用与使用风险由操作者自行承担。
+
+---
+
+## 核心特性
+
+- **多卡顺位自动调度**：支持 `T4 / L4 / G4 / A100 / H100` 单卡或拖拽多卡优先级轮询、单活约束、退避抖动（尊重服务端 `Retry-After`）、暂停/恢复/取消、状态核对（reconciling）与重启持久化。
+- **Telegram 私聊远程操控**：严格绑定单个白名单私聊用户 ID，支持查看状态与余额、发起抢卡（如 `/a100 6h`、`/auto 08:00`）、动态调整排队截止时间（`/wait`）、实时进度卡片、一键接管（Claim）、延长时长、停止实例及 12 项细粒度事件通知。
+- **多重止损与所有权隔离**：严格区分 Pilot 自有实例（`ownership=pilot`）与外部实例（只读不误停）；支持无人认领自动释放、最长运行时间、余额保护阈值、部署失败释放与独立 Watchdog 尽力释放。
+- **现代化 Web 管理面板（10 个页面）**：React 19 + TypeScript + Tailwind CSS v4，支持深浅双主题、iOS/移动端 PWA 适配、WebSocket 实时事件同步、全屏登录门禁（Operator Token、HttpOnly 会话 Cookie 与 WebAuthn / 1Password Passkey）。
+- **7×24 成功率热力图与数据分析**：按单次尝试（成功 vs `capacity_exhausted`）统计各时段各型号 GPU 抢卡成功率，排除网络/限流/授权噪音，自动匹配浏览器 IANA 时区，支持按 GPU 筛选与多色分档显示。
+- **模板化部署计划**：内置 `clean / jupyter / comfyui / llama_cpp` 模板与 JSON Schema 表单、7 阶段部署进度与重部署路径，未信任第三方插件默认锁定为只读草稿。
+- **安全优先的三模式隔离**：默认 `disabled` 模式；`mock` 模式提供完整前后端仿真（零真实计费）；`colab` 模式默认只读，需显式设置 `PILOT_COLAB_ALLOW_ALLOCATE=true` 才开放真实申请。
+
+---
+
+## 界面预览（Mock 模式截图）
+
+| 概览仪表盘 | 多卡顺位 GPU 调度 |
+| :---: | :---: |
+| ![概览仪表盘](assets/screenshots/dashboard.png) | ![GPU 调度](assets/screenshots/scheduler.png) |
+
+<p align="center">
+  <strong>7×24 小时各时段申请成功率多色热力图与 GPU 统计</strong><br/>
+  <img src="assets/screenshots/analytics-heatmap.png" alt="7×24 申请成功率热力图" width="100%">
+</p>
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    Web["Browser / PWA<br/>(React 19 + Vite)"] -->|HTTPS| Proxy["Reverse Proxy /<br/>Cloudflare Tunnel"]
+    TG["Telegram Private Chat<br/>(Single Allowlisted User)"] <-->|Long Polling| Backend
+    Proxy --> Nginx["Web Container<br/>(Nginx 127.0.0.1:18766)"]
+    Nginx -->|/api/v1 & /api/v1/ws| Backend["Backend Container<br/>(FastAPI + AsyncIO 127.0.0.1:18765)"]
+    Backend --> DB[("SQLite WAL<br/>(/data/*.sqlite)")]
+    Backend --> Secrets[("Read-Only Secrets<br/>(/run/pilot/*.key)")]
+    Backend <-->|google-colab-cli 0.8.1| Colab["Google Colab API"]
+```
+
+---
+
+## 技术栈
+
+| 模块 | 主要技术 |
+| --- | --- |
+| 后端 | Python 3.12+, FastAPI, Pydantic v2, SQLAlchemy 2, Alembic, SQLite (WAL), AsyncIO, aiogram 3, WebSockets, cryptography (Fernet), py_webauthn, `google-colab-cli==0.8.1` |
+| 前端 | React 19, TypeScript 6, Vite 8, Tailwind CSS v4, Radix UI, TanStack Query v5, React Router v7, Zustand v5, Recharts v3, Vitest, ESLint 10 |
+| 部署 | Docker Compose v2, Nginx unprivileged, 只读根文件系统 + `cap_drop: [ALL]` + UID `10001` |
+
+---
+
+## 快速开始（本地 Mock 模式，零真实费用）
+
+推荐先用 `mock` 模式体验完整界面与调度流程，不会连接 Google 或产生任何费用。
+
+### 1. 启动后端
+
+**Windows (PowerShell)**：
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python -m pip install -r backend/requirements-dev.txt
+$env:PILOT_PROVIDER = "mock"
+$env:PILOT_ORIGIN = "http://localhost:5173"
+$env:PILOT_TOKEN = .\.venv\Scripts\python -c "import secrets; print(secrets.token_hex(32))"
+Write-Host "Operator Token: $env:PILOT_TOKEN"
+.\.venv\Scripts\python -m uvicorn main:create_app --factory --app-dir backend --host 127.0.0.1 --port 8000 --no-access-log
+```
+
+**Linux / macOS**：
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r backend/requirements-dev.txt
+export PILOT_PROVIDER=mock
+export PILOT_ORIGIN=http://localhost:5173
+export PILOT_TOKEN=$(.venv/bin/python -c "import secrets; print(secrets.token_hex(32))")
+echo "Operator Token: $PILOT_TOKEN"
+.venv/bin/python -m uvicorn main:create_app --factory --app-dir backend --host 127.0.0.1 --port 8000 --no-access-log
+```
+
+### 2. 启动前端（需要 Node.js >= 20）
+
+```bash
+cd frontend
+npm ci
+# 联调本地后端（Vite 已内置 /api/v1 与 /api/v1/ws 代理到 localhost:8000）
+VITE_USE_MOCK=false npm run dev
+```
+
+打开 `http://localhost:5173`，输入终端打印的 `Operator Token` 即可登录。  
+若只想纯前端离线预览（无需启动后端），直接运行 `npm run dev`（默认使用 `frontend/.env.development` 中的 `VITE_USE_MOCK=true`）。
+
+---
+
+## 生产部署（VPS + Docker Compose + HTTPS）
+
+> 生产环境**必须**通过 HTTPS 域名访问，以启用 HttpOnly Secure 会话 Cookie、WebSocket 精确 Origin 校验与 WebAuthn Passkey。后端与 Web 容器均默认仅绑定 `127.0.0.1`。
+
+### 方式一：让 AI 助手一键替你部署（最省事）
+
+如果你正在使用 Claude Code、Codex、Cursor、Windsurf、Antigravity / T3 Code 等带终端能力的 AI 助手，直接把下面的提示词复制给它即可自动完成环境检查、密钥权限配置、容器构建、HTTPS 反代和定时备份（完整 AI 执行手册见 [docs/ai-deploy.md](docs/ai-deploy.md)）：
+
+```text
+请帮我部署开源项目 Colab Pilot（https://github.com/Trovoy/colab-pilot.git），先完整阅读 docs/ai-deploy.md 并严格按其中的「AI Agent 标准执行手册」和「安全红线」执行。
+目标机器：<本机 / ssh user@your-vps-ip>，安装目录：/opt/colab-pilot，
+访问域名：https://<你的域名>，HTTPS 方案：<Caddy / Cloudflare Tunnel / Nginx>，
+Telegram：<暂不启用 / 启用，数字 User ID 为 ...>，先用只读模式验证并配置每日备份。
+全程不要打印或索要任何 Token、密钥或 OAuth 授权码。
+```
+
+### 方式二：Linux 一键安装脚本（3 步手动部署）
+
+```bash
+git clone https://github.com/Trovoy/colab-pilot.git /opt/colab-pilot
+cd /opt/colab-pilot
+./deploy/install.sh
+```
+
+脚本会自动引导填写域名与可选 Telegram ID，生成高强度 `PILOT_TOKEN` 与 `secrets/colab.key`，自动设置容器 UID/GID `10001` 权限，在 `.env` 中写入 `COMPOSE_FILE`（之后直接 `docker compose up -d` / `docker compose logs` 即可，不用再手写多个 `-f`），执行预检并启动后端与前端容器。
+
+> 默认 `PILOT_COLAB_ALLOW_ALLOCATE=false`（只读模式）。建议先离线备份 `secrets/colab.key`，登录后在只读模式下完成 Google OAuth 并核对余额，确认无误后再将 `.env` 中 `PILOT_COLAB_ALLOW_ALLOCATE` 改为 `true` 并执行 `docker compose up -d`。
+
+### 配置 HTTPS 入口（三选一）
+
+将你的 HTTPS 域名反代到 `http://127.0.0.1:18766`（Nginx Web 容器会自动将 `/api/v1` 和 `/api/v1/ws` 转发至后端）：
+
+- **Caddy（最简，3 行自动申请 HTTPS 证书）**：参考 [deploy/Caddyfile.example](deploy/Caddyfile.example)
+- **Cloudflare Tunnel（无需开放公网 80/443 端口）**：在 VPS 安装 `cloudflared` 指向 `http://127.0.0.1:18766`，见 [docs/operations.md](docs/operations.md)
+- **Nginx + TLS / mTLS**：参考 [deploy/nginx.conf.example](deploy/nginx.conf.example) 与 [docs/operations.md](docs/operations.md)
+
+### 每日定时备份
+
+仓库提供基于 SQLite 在线备份 API 的 [deploy/backup-daily.sh](deploy/backup-daily.sh)（自动识别所在仓库目录）和 [backend/backup.py](backend/backup.py)，可通过 crontab 每日定时执行备份并校验完整性，详见 [docs/operations.md](docs/operations.md)。
+
+---
+
+## 开发与测试
+
+```bash
+# 后端：校验 OpenAPI 契约、运行全部测试与代码检查
+.venv/bin/python backend/contract.py
+.venv/bin/python -m pytest backend -q
+.venv/bin/python -m ruff check backend
+
+# 前端：类型检查、ESLint、单元测试与生产构建
+cd frontend
+npm run typecheck
+npm run lint
+npm run test
+npm run build
+```
+
+---
+
+## 已知限制与边界
+
+- **单进程单节点**：SQLite 仅支持单进程、单副本访问，切勿让多个 Worker 同时挂载同一个数据库或使用同一个 Telegram Bot Token 轮询。
+- **GPU 与显存选择**：受上游 Colab API 限制，可按 `T4 / L4 / G4 / A100 / H100` 排队请求，但无法直接指定 A100 显存规格（如强制 80GB）；高端卡可用性完全取决于账号权限与 Google 实时容量。
+- **账单与指标**：CU 消耗与速率为估算/采集值，**不构成精确账单**；探针硬件指标在未配置 opt-in SSH 采集时为不可用。
+- **Telegram 真实模式能力**：真实 `colab` 模式下支持查状态/余额、发起排队、`/wait`、认领、延时、停止与取消；`/deploy` 命令目前仅在 `mock` 模式开放。
+- **应用部署模板**：ComfyUI / llama.cpp / Jupyter 模板需要预先准备模型文件，第三方未信任插件（如 MiniMax H3）默认禁止直接执行；切勿将 Jupyter、SSH 或模型端口直接暴露到公网。
+- **跨端接管**：通过 Pilot 认领实例仅表示由操作者确认保留该运行实例，不等于自动在桌面端 Playground 中复用连接状态。
+
+---
+
+## 文档索引
+
+- [让 AI 助手一键部署指南（含提示词与 Runbook）](docs/ai-deploy.md)
+- [架构与设计边界](docs/architecture.md)
+- [Google OAuth、Telegram 与部署模式说明](docs/integrations.md)
+- [私有访问、生产部署、HTTPS 与备份运维](docs/operations.md)
+- [前端集成与交互规范](docs/frontend-integration.md)
+- [OpenAPI 契约](contracts/openapi.json) · [WebSocket 协议](contracts/websocket.md) · [契约变更日志](contracts/CHANGELOG.md)
+
+---
+
+## 第三方组件与许可证
+
+本项目采用 **[Apache License 2.0](LICENSE)** 开源。
+
+核心上游依赖及参考：
+- [google-colab-cli](https://github.com/googlecolab/google-colab-cli) — Apache-2.0
+- [FastAPI](https://github.com/fastapi/fastapi) / [React](https://github.com/facebook/react) / [aiogram](https://github.com/aiogram/aiogram) 等详见 [backend/requirements.txt](backend/requirements.txt) 与 [frontend/package.json](frontend/package.json)

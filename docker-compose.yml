@@ -1,0 +1,41 @@
+name: colab-pilot
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "127.0.0.1:${PILOT_PORT:-18765}:8000"
+    environment:
+      PILOT_TOKEN: "${PILOT_TOKEN:?Set PILOT_TOKEN in .env}"
+      PILOT_PROVIDER: "${PILOT_PROVIDER:-disabled}"
+      PILOT_COLAB_ALLOW_ALLOCATE: "${PILOT_COLAB_ALLOW_ALLOCATE:-false}"
+      PILOT_DATA_DIR: /data
+      PILOT_ORIGIN: "${PILOT_ORIGIN:-}"
+      PILOT_KEY_FILE: "${PILOT_KEY_FILE:-}"
+      PILOT_BOT_TOKEN_FILE: "${PILOT_BOT_TOKEN_FILE:-}"
+      PILOT_TELEGRAM_USER_ID: "${PILOT_TELEGRAM_USER_ID:-}"
+      PILOT_TIMEZONE: "${PILOT_TIMEZONE:-Asia/Taipei}"
+    volumes:
+      - pilot_data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json, os, urllib.request as u; assert json.load(u.urlopen(u.Request('http://127.0.0.1:8000/api/v1/system/health',headers={'Authorization':'Bearer '+os.environ['PILOT_TOKEN']}),timeout=3))['status']=='ok'"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+volumes:
+  pilot_data:

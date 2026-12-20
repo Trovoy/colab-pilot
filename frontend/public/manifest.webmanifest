@@ -1,0 +1,18 @@
+{
+  "name": "Colab Pilot",
+  "short_name": "Colab Pilot",
+  "description": "Google Colab 云端 GPU 调度与实例管理平台",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0A0B0E",
+  "theme_color": "#0A0B0E",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

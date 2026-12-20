@@ -1,0 +1,1283 @@
+{
+  "get_system_health": {
+    "response": {
+      "status": "ok",
+      "version": "0.7.0",
+      "provider": "disabled"
+    }
+  },
+  "get_dashboard": {
+    "response": {
+      "health": {
+        "status": "ok",
+        "version": "0.7.0",
+        "provider": "disabled"
+      },
+      "account": null,
+      "task": null,
+      "session": null,
+      "last_deployment": null
+    }
+  },
+  "get_settings": {
+    "response": {
+      "policy": {
+        "priority": [
+          {
+            "gpu": "G4",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "H100",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "A100",
+            "min_vram_mib": 80000
+          }
+        ],
+        "min_vram_mib": 0,
+        "max_cu_per_hour": null,
+        "max_wait_seconds": 7200,
+        "retry": {
+          "cap_seconds": 180,
+          "initial_seconds": 60,
+          "jitter_fraction": 0.2,
+          "multiplier": 2.0
+        }
+      },
+      "max_concurrent_requests": 1,
+      "max_sessions": 1,
+      "run_minutes": 120,
+      "max_session_cu": 30,
+      "reserve_cu": 50,
+      "claim_minutes": 15,
+      "release_on_deploy_failure": true
+    }
+  },
+  "get_telegram": {
+    "response": {
+      "events": {
+        "task.started": true,
+        "task.succeeded": true,
+        "task.timed_out": true,
+        "task.failed": true,
+        "deployment.started": true,
+        "deployment.succeeded": true,
+        "deployment.failed": true,
+        "account.low_balance": true,
+        "account.auth_expired": true,
+        "session.stopping": true,
+        "session.disconnected": true,
+        "session.released": true
+      },
+      "configured": false,
+      "enabled": false,
+      "connected": false
+    }
+  },
+  "get_accounts_by_id": {
+    "response": {
+      "id": "demo",
+      "email": null,
+      "status": "connected",
+      "balance_cu": null,
+      "rate": {
+        "source": "unavailable",
+        "cu_per_hour": null,
+        "observed_at": null
+      },
+      "assignment_count": null,
+      "sampled_at": null
+    }
+  },
+  "get_sessions_by_id_metrics": {
+    "response": {
+      "source": "unavailable",
+      "sampled_at": null,
+      "gpu_name": null,
+      "vram_total_mib": null,
+      "vram_used_mib": null,
+      "gpu_percent": null,
+      "cpu_percent": null,
+      "memory_percent": null,
+      "disk_percent": null
+    }
+  },
+  "get_templates_by_id_export": {
+    "response": {
+      "name": "demo",
+      "kind": "clean",
+      "parameters": {},
+      "plugin": null
+    }
+  },
+  "get_deployments_last": {
+    "response": {
+      "session_id": "demo",
+      "template_id": "demo",
+      "stages": [
+        {
+          "name": "acquire_runtime",
+          "status": "pending"
+        },
+        {
+          "name": "check_hardware",
+          "status": "pending"
+        },
+        {
+          "name": "install_dependencies",
+          "status": "pending"
+        },
+        {
+          "name": "download_model",
+          "status": "pending"
+        },
+        {
+          "name": "start_service",
+          "status": "pending"
+        },
+        {
+          "name": "health_check",
+          "status": "pending"
+        },
+        {
+          "name": "complete",
+          "status": "pending"
+        }
+      ],
+      "id": "demo",
+      "configuration": {
+        "name": "demo",
+        "kind": "clean",
+        "parameters": {},
+        "plugin": null
+      },
+      "status": "pending",
+      "created_at": "2026-01-01T00:00:00Z",
+      "finished_at": null,
+      "error": null
+    }
+  },
+  "get_accounts": {
+    "response": {
+      "items": [],
+      "total": 0
+    }
+  },
+  "get_gpus": {
+    "response": {
+      "items": [],
+      "total": 0
+    }
+  },
+  "get_scheduler_tasks": {
+    "response": {
+      "items": [],
+      "total": 0
+    }
+  },
+  "get_scheduler_tasks_by_id": {
+    "response": {
+      "id": "demo",
+      "account_id": "demo",
+      "policy": {
+        "priority": [
+          {
+            "gpu": "G4",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "H100",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "A100",
+            "min_vram_mib": 80000
+          }
+        ],
+        "min_vram_mib": 0,
+        "max_cu_per_hour": null,
+        "max_wait_seconds": 7200,
+        "retry": {
+          "initial_seconds": 60,
+          "cap_seconds": 180,
+          "multiplier": 2.0,
+          "jitter_fraction": 0.2
+        }
+      },
+      "template_id": null,
+      "status": "queued",
+      "created_at": "2026-01-01T00:00:00Z",
+      "deadline": "2026-01-01T02:00:00Z",
+      "next_attempt_at": null,
+      "attempts": 0,
+      "current_gpu": null,
+      "session_id": null,
+      "error": null,
+      "finished_at": null
+    }
+  },
+  "get_scheduler_tasks_by_id_logs": {
+    "response": {
+      "items": [],
+      "total": 0
+    }
+  },
+  "get_scheduler_tasks_by_id_attempts": {
+    "response": {
+      "items": [],
+      "total": 0
+    }
+  },
+  "get_sessions": {
+    "response": {
+      "items": [],
+      "total": 0
+    }
+  },
+  "get_sessions_by_id": {
+    "response": {
+      "id": "demo",
+      "account_id": "demo",
+      "task_id": null,
+      "ownership": "pilot",
+      "status": "verifying",
+      "gpu": null,
+      "region": null,
+      "metrics": {
+        "source": "unavailable",
+        "sampled_at": null,
+        "gpu_name": null,
+        "vram_total_mib": null,
+        "vram_used_mib": null,
+        "gpu_percent": null,
+        "cpu_percent": null,
+        "memory_percent": null,
+        "disk_percent": null
+      },
+      "rate": {
+        "source": "unavailable",
+        "cu_per_hour": null,
+        "observed_at": null
+      },
+      "estimated_cu": null,
+      "started_at": null,
+      "uptime_seconds": null,
+      "claim_by": null,
+      "stop_at": null,
+      "ended_at": null,
+      "watchdog": "unavailable",
+      "access": "unavailable"
+    }
+  },
+  "get_sessions_by_id_logs": {
+    "response": {
+      "items": [],
+      "total": 0
+    }
+  },
+  "get_templates": {
+    "response": {
+      "items": [],
+      "total": 0
+    }
+  },
+  "get_templates_by_id": {
+    "response": {
+      "name": "demo",
+      "kind": "clean",
+      "parameters": {},
+      "plugin": null,
+      "id": "demo",
+      "is_default": false,
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  },
+  "get_deployments": {
+    "response": {
+      "items": [],
+      "total": 0
+    }
+  },
+  "get_deployments_by_id": {
+    "response": {
+      "session_id": "demo",
+      "template_id": "demo",
+      "stages": [
+        {
+          "name": "acquire_runtime",
+          "status": "pending"
+        },
+        {
+          "name": "check_hardware",
+          "status": "pending"
+        },
+        {
+          "name": "install_dependencies",
+          "status": "pending"
+        },
+        {
+          "name": "download_model",
+          "status": "pending"
+        },
+        {
+          "name": "start_service",
+          "status": "pending"
+        },
+        {
+          "name": "health_check",
+          "status": "pending"
+        },
+        {
+          "name": "complete",
+          "status": "pending"
+        }
+      ],
+      "id": "demo",
+      "configuration": {
+        "name": "demo",
+        "kind": "clean",
+        "parameters": {},
+        "plugin": null
+      },
+      "status": "pending",
+      "created_at": "2026-01-01T00:00:00Z",
+      "finished_at": null,
+      "error": null
+    }
+  },
+  "get_deployments_by_id_logs": {
+    "response": {
+      "items": [],
+      "total": 0
+    }
+  },
+  "get_history": {
+    "response": {
+      "items": [],
+      "total": 0
+    }
+  },
+  "get_analytics": {
+    "response": {
+      "total": 168,
+      "items": [
+        {
+          "key": "1-14",
+          "requests": 4,
+          "successes": 3,
+          "success_ratio": 0.75,
+          "average_wait_seconds": 75,
+          "runtime_seconds": 360,
+          "estimated_cu": 1,
+          "measured_cu": null
+        }
+      ]
+    }
+  },
+  "post_auth_google_start": {
+    "response": {
+      "flow_id": "demo",
+      "authorization_url": "https://example.invalid/authorize",
+      "expires_at": "2026-01-01T00:00:00Z"
+    }
+  },
+  "post_auth_google_complete": {
+    "response": {
+      "id": "demo",
+      "email": null,
+      "status": "connected",
+      "balance_cu": null,
+      "rate": {
+        "source": "unavailable",
+        "cu_per_hour": null,
+        "observed_at": null
+      },
+      "assignment_count": null,
+      "sampled_at": null
+    },
+    "request": {
+      "flow_id": "demo",
+      "code": "demo"
+    }
+  },
+  "post_accounts_by_id_logout": {
+    "response": {
+      "id": "demo",
+      "ok": true
+    }
+  },
+  "post_scheduler_tasks": {
+    "response": {
+      "id": "demo",
+      "account_id": "demo",
+      "policy": {
+        "priority": [
+          {
+            "gpu": "G4",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "H100",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "A100",
+            "min_vram_mib": 80000
+          }
+        ],
+        "min_vram_mib": 0,
+        "max_cu_per_hour": null,
+        "max_wait_seconds": 7200,
+        "retry": {
+          "initial_seconds": 60,
+          "cap_seconds": 180,
+          "multiplier": 2.0,
+          "jitter_fraction": 0.2
+        }
+      },
+      "template_id": null,
+      "status": "queued",
+      "created_at": "2026-01-01T00:00:00Z",
+      "deadline": "2026-01-01T02:00:00Z",
+      "next_attempt_at": null,
+      "attempts": 0,
+      "current_gpu": null,
+      "session_id": null,
+      "error": null,
+      "finished_at": null
+    },
+    "request": {
+      "account_id": "mock",
+      "policy": {
+        "priority": [
+          {
+            "gpu": "G4",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "H100",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "A100",
+            "min_vram_mib": 80000
+          }
+        ],
+        "min_vram_mib": 0,
+        "max_cu_per_hour": null,
+        "max_wait_seconds": 7200,
+        "retry": {
+          "initial_seconds": 60,
+          "cap_seconds": 180,
+          "multiplier": 2.0,
+          "jitter_fraction": 0.2
+        }
+      },
+      "template_id": null
+    }
+  },
+  "post_scheduler_preflight": {
+    "response": {
+      "retry_at": null,
+      "provider": "mock",
+      "account_id": "mock",
+      "checked_at": "2026-01-01T00:00:00Z",
+      "allowed": true,
+      "balance_cu": 1000,
+      "reserve_cu": 50,
+      "budget_cu": 30,
+      "run_minutes": 120,
+      "claim_minutes": 15,
+      "blockers": [],
+      "candidates": [
+        {
+          "gpu": "G4",
+          "min_vram_mib": 0,
+          "rate": {
+            "source": "estimated",
+            "cu_per_hour": 10,
+            "observed_at": "2026-01-01T00:00:00Z"
+          },
+          "affordable_seconds": 10800,
+          "projected_cu": 20,
+          "blockers": []
+        },
+        {
+          "gpu": "H100",
+          "min_vram_mib": 0,
+          "rate": {
+            "source": "estimated",
+            "cu_per_hour": 10,
+            "observed_at": "2026-01-01T00:00:00Z"
+          },
+          "affordable_seconds": 10800,
+          "projected_cu": 20,
+          "blockers": []
+        },
+        {
+          "gpu": "A100",
+          "min_vram_mib": 80000,
+          "rate": {
+            "source": "estimated",
+            "cu_per_hour": 10,
+            "observed_at": "2026-01-01T00:00:00Z"
+          },
+          "affordable_seconds": 10800,
+          "projected_cu": 20,
+          "blockers": []
+        }
+      ]
+    },
+    "request": {
+      "account_id": "mock",
+      "policy": {
+        "priority": [
+          {
+            "gpu": "G4",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "H100",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "A100",
+            "min_vram_mib": 80000
+          }
+        ],
+        "min_vram_mib": 0,
+        "max_cu_per_hour": null,
+        "max_wait_seconds": 7200,
+        "retry": {
+          "initial_seconds": 60,
+          "cap_seconds": 180,
+          "multiplier": 2.0,
+          "jitter_fraction": 0.2
+        }
+      },
+      "template_id": null
+    }
+  },
+  "post_templates": {
+    "response": {
+      "name": "demo",
+      "kind": "clean",
+      "parameters": {},
+      "plugin": null,
+      "id": "demo",
+      "is_default": false,
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    "request": {
+      "name": "demo",
+      "kind": "clean",
+      "parameters": {},
+      "plugin": null
+    }
+  },
+  "post_templates_import": {
+    "response": {
+      "name": "demo",
+      "kind": "clean",
+      "parameters": {},
+      "plugin": null,
+      "id": "demo",
+      "is_default": false,
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    "request": {
+      "name": "demo",
+      "kind": "clean",
+      "parameters": {},
+      "plugin": null
+    }
+  },
+  "post_deployments": {
+    "response": {
+      "session_id": "demo",
+      "template_id": "demo",
+      "stages": [
+        {
+          "name": "acquire_runtime",
+          "status": "pending"
+        },
+        {
+          "name": "check_hardware",
+          "status": "pending"
+        },
+        {
+          "name": "install_dependencies",
+          "status": "pending"
+        },
+        {
+          "name": "download_model",
+          "status": "pending"
+        },
+        {
+          "name": "start_service",
+          "status": "pending"
+        },
+        {
+          "name": "health_check",
+          "status": "pending"
+        },
+        {
+          "name": "complete",
+          "status": "pending"
+        }
+      ],
+      "id": "demo",
+      "configuration": {
+        "name": "demo",
+        "kind": "clean",
+        "parameters": {},
+        "plugin": null
+      },
+      "status": "pending",
+      "created_at": "2026-01-01T00:00:00Z",
+      "finished_at": null,
+      "error": null
+    },
+    "request": {
+      "session_id": "demo",
+      "template_id": "demo"
+    }
+  },
+  "post_deployments_by_id_redeploy": {
+    "response": {
+      "session_id": "demo",
+      "template_id": "demo",
+      "stages": [
+        {
+          "name": "acquire_runtime",
+          "status": "pending"
+        },
+        {
+          "name": "check_hardware",
+          "status": "pending"
+        },
+        {
+          "name": "install_dependencies",
+          "status": "pending"
+        },
+        {
+          "name": "download_model",
+          "status": "pending"
+        },
+        {
+          "name": "start_service",
+          "status": "pending"
+        },
+        {
+          "name": "health_check",
+          "status": "pending"
+        },
+        {
+          "name": "complete",
+          "status": "pending"
+        }
+      ],
+      "id": "demo",
+      "configuration": {
+        "name": "demo",
+        "kind": "clean",
+        "parameters": {},
+        "plugin": null
+      },
+      "status": "pending",
+      "created_at": "2026-01-01T00:00:00Z",
+      "finished_at": null,
+      "error": null
+    }
+  },
+  "post_scheduler_tasks_by_id_pause": {
+    "response": {
+      "id": "demo",
+      "account_id": "demo",
+      "policy": {
+        "priority": [
+          {
+            "gpu": "G4",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "H100",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "A100",
+            "min_vram_mib": 80000
+          }
+        ],
+        "min_vram_mib": 0,
+        "max_cu_per_hour": null,
+        "max_wait_seconds": 7200,
+        "retry": {
+          "initial_seconds": 60,
+          "cap_seconds": 180,
+          "multiplier": 2.0,
+          "jitter_fraction": 0.2
+        }
+      },
+      "template_id": null,
+      "status": "paused",
+      "created_at": "2026-01-01T00:00:00Z",
+      "deadline": "2026-01-01T02:00:00Z",
+      "next_attempt_at": null,
+      "attempts": 0,
+      "current_gpu": null,
+      "session_id": null,
+      "error": null,
+      "finished_at": null
+    }
+  },
+  "post_scheduler_tasks_by_id_resume": {
+    "response": {
+      "id": "demo",
+      "account_id": "demo",
+      "policy": {
+        "priority": [
+          {
+            "gpu": "G4",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "H100",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "A100",
+            "min_vram_mib": 80000
+          }
+        ],
+        "min_vram_mib": 0,
+        "max_cu_per_hour": null,
+        "max_wait_seconds": 7200,
+        "retry": {
+          "initial_seconds": 60,
+          "cap_seconds": 180,
+          "multiplier": 2.0,
+          "jitter_fraction": 0.2
+        }
+      },
+      "template_id": null,
+      "status": "queued",
+      "created_at": "2026-01-01T00:00:00Z",
+      "deadline": "2026-01-01T02:00:00Z",
+      "next_attempt_at": null,
+      "attempts": 0,
+      "current_gpu": null,
+      "session_id": null,
+      "error": null,
+      "finished_at": null
+    }
+  },
+  "post_scheduler_tasks_by_id_cancel": {
+    "response": {
+      "id": "demo",
+      "account_id": "demo",
+      "policy": {
+        "priority": [
+          {
+            "gpu": "G4",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "H100",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "A100",
+            "min_vram_mib": 80000
+          }
+        ],
+        "min_vram_mib": 0,
+        "max_cu_per_hour": null,
+        "max_wait_seconds": 7200,
+        "retry": {
+          "initial_seconds": 60,
+          "cap_seconds": 180,
+          "multiplier": 2.0,
+          "jitter_fraction": 0.2
+        }
+      },
+      "template_id": null,
+      "status": "cancelled",
+      "created_at": "2026-01-01T00:00:00Z",
+      "deadline": "2026-01-01T02:00:00Z",
+      "next_attempt_at": null,
+      "attempts": 0,
+      "current_gpu": null,
+      "session_id": null,
+      "error": null,
+      "finished_at": null
+    }
+  },
+  "post_sessions_by_id_claim": {
+    "response": {
+      "id": "demo",
+      "account_id": "demo",
+      "task_id": null,
+      "ownership": "pilot",
+      "status": "active",
+      "gpu": null,
+      "region": null,
+      "metrics": {
+        "source": "unavailable",
+        "sampled_at": null,
+        "gpu_name": null,
+        "vram_total_mib": null,
+        "vram_used_mib": null,
+        "gpu_percent": null,
+        "cpu_percent": null,
+        "memory_percent": null,
+        "disk_percent": null
+      },
+      "rate": {
+        "source": "unavailable",
+        "cu_per_hour": null,
+        "observed_at": null
+      },
+      "estimated_cu": null,
+      "started_at": null,
+      "uptime_seconds": null,
+      "claim_by": null,
+      "stop_at": null,
+      "ended_at": null,
+      "watchdog": "unavailable",
+      "access": "unavailable"
+    }
+  },
+  "post_sessions_by_id_extend": {
+    "response": {
+      "id": "demo",
+      "account_id": "demo",
+      "task_id": null,
+      "ownership": "pilot",
+      "status": "active",
+      "gpu": null,
+      "region": null,
+      "metrics": {
+        "source": "unavailable",
+        "sampled_at": null,
+        "gpu_name": null,
+        "vram_total_mib": null,
+        "vram_used_mib": null,
+        "gpu_percent": null,
+        "cpu_percent": null,
+        "memory_percent": null,
+        "disk_percent": null
+      },
+      "rate": {
+        "source": "unavailable",
+        "cu_per_hour": null,
+        "observed_at": null
+      },
+      "estimated_cu": null,
+      "started_at": null,
+      "uptime_seconds": null,
+      "claim_by": null,
+      "stop_at": null,
+      "ended_at": null,
+      "watchdog": "unavailable",
+      "access": "unavailable"
+    },
+    "request": {
+      "minutes": 1
+    }
+  },
+  "post_sessions_by_id_stop": {
+    "response": {
+      "id": "demo",
+      "account_id": "demo",
+      "task_id": null,
+      "ownership": "pilot",
+      "status": "releasing",
+      "gpu": null,
+      "region": null,
+      "metrics": {
+        "source": "unavailable",
+        "sampled_at": null,
+        "gpu_name": null,
+        "vram_total_mib": null,
+        "vram_used_mib": null,
+        "gpu_percent": null,
+        "cpu_percent": null,
+        "memory_percent": null,
+        "disk_percent": null
+      },
+      "rate": {
+        "source": "unavailable",
+        "cu_per_hour": null,
+        "observed_at": null
+      },
+      "estimated_cu": null,
+      "started_at": null,
+      "uptime_seconds": null,
+      "claim_by": null,
+      "stop_at": null,
+      "ended_at": null,
+      "watchdog": "unavailable",
+      "access": "unavailable"
+    }
+  },
+  "post_templates_by_id_copy": {
+    "response": {
+      "name": "demo",
+      "kind": "clean",
+      "parameters": {},
+      "plugin": null,
+      "id": "demo",
+      "is_default": false,
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  },
+  "post_templates_by_id_default": {
+    "response": {
+      "name": "demo",
+      "kind": "clean",
+      "parameters": {},
+      "plugin": null,
+      "id": "demo",
+      "is_default": false,
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  },
+  "get_templates_by_id_plan": {
+    "response": {
+      "kind": "llama_cpp",
+      "simulation_only": true,
+      "deployable": true,
+      "required_files": [
+        "/content/models/demo.gguf"
+      ],
+      "services": [
+        "127.0.0.1:8080"
+      ],
+      "skipped_stages": [
+        "download_model"
+      ],
+      "blockers": []
+    }
+  },
+  "post_deployments_by_id_cancel": {
+    "response": {
+      "session_id": "demo",
+      "template_id": "demo",
+      "stages": [
+        {
+          "name": "acquire_runtime",
+          "status": "cancelled"
+        },
+        {
+          "name": "check_hardware",
+          "status": "cancelled"
+        },
+        {
+          "name": "install_dependencies",
+          "status": "cancelled"
+        },
+        {
+          "name": "download_model",
+          "status": "cancelled"
+        },
+        {
+          "name": "start_service",
+          "status": "cancelled"
+        },
+        {
+          "name": "health_check",
+          "status": "cancelled"
+        },
+        {
+          "name": "complete",
+          "status": "cancelled"
+        }
+      ],
+      "id": "demo",
+      "configuration": {
+        "name": "demo",
+        "kind": "clean",
+        "parameters": {},
+        "plugin": null
+      },
+      "status": "cancelled",
+      "created_at": "2026-01-01T00:00:00Z",
+      "finished_at": "2026-01-01T00:00:00Z",
+      "error": null
+    }
+  },
+  "delete_templates_by_id": {
+    "response": {
+      "id": "demo",
+      "ok": true
+    }
+  },
+  "put_templates_by_id": {
+    "response": {
+      "name": "demo",
+      "kind": "clean",
+      "parameters": {},
+      "plugin": null,
+      "id": "demo",
+      "is_default": false,
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    "request": {
+      "name": "demo",
+      "kind": "clean",
+      "parameters": {},
+      "plugin": null
+    }
+  },
+  "put_settings": {
+    "response": {
+      "policy": {
+        "priority": [
+          {
+            "gpu": "G4",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "H100",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "A100",
+            "min_vram_mib": 80000
+          }
+        ],
+        "min_vram_mib": 0,
+        "max_cu_per_hour": null,
+        "max_wait_seconds": 7200,
+        "retry": {
+          "cap_seconds": 180,
+          "initial_seconds": 60,
+          "jitter_fraction": 0.2,
+          "multiplier": 2.0
+        }
+      },
+      "max_concurrent_requests": 1,
+      "max_sessions": 1,
+      "run_minutes": 120,
+      "max_session_cu": 30,
+      "reserve_cu": 50,
+      "claim_minutes": 15,
+      "release_on_deploy_failure": true
+    },
+    "request": {
+      "policy": {
+        "priority": [
+          {
+            "gpu": "G4",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "H100",
+            "min_vram_mib": 0
+          },
+          {
+            "gpu": "A100",
+            "min_vram_mib": 80000
+          }
+        ],
+        "min_vram_mib": 0,
+        "max_cu_per_hour": null,
+        "max_wait_seconds": 7200,
+        "retry": {
+          "cap_seconds": 180,
+          "initial_seconds": 60,
+          "jitter_fraction": 0.2,
+          "multiplier": 2.0
+        }
+      },
+      "max_concurrent_requests": 1,
+      "max_sessions": 1,
+      "run_minutes": 120,
+      "max_session_cu": 30,
+      "reserve_cu": 50,
+      "claim_minutes": 15,
+      "release_on_deploy_failure": true
+    }
+  },
+  "put_telegram": {
+    "response": {
+      "events": {
+        "task.started": true,
+        "task.succeeded": true,
+        "task.timed_out": true,
+        "task.failed": true,
+        "deployment.started": true,
+        "deployment.succeeded": true,
+        "deployment.failed": true,
+        "account.low_balance": true,
+        "account.auth_expired": true,
+        "session.stopping": true,
+        "session.disconnected": true,
+        "session.released": true
+      },
+      "configured": false,
+      "enabled": false,
+      "connected": false
+    },
+    "request": {
+      "events": {
+        "task.started": false,
+        "task.succeeded": true
+      },
+      "enabled": false
+    }
+  },
+  "get_plugins_schemas": {
+    "response": {
+      "items": [
+        {
+          "kind": "clean",
+          "source": "pilot",
+          "can_save": true,
+          "deployable": true,
+          "needs": [],
+          "parameters_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "title": "Clean",
+            "type": "object"
+          }
+        },
+        {
+          "kind": "comfyui",
+          "source": "pilot",
+          "can_save": true,
+          "deployable": true,
+          "needs": [],
+          "parameters_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "precision": {
+                "default": "auto",
+                "enum": [
+                  "auto",
+                  "fp16",
+                  "bf16"
+                ],
+                "title": "Precision",
+                "type": "string"
+              },
+              "low_vram": {
+                "default": false,
+                "title": "Low Vram",
+                "type": "boolean"
+              }
+            },
+            "title": "ComfyUI",
+            "type": "object"
+          }
+        },
+        {
+          "kind": "minimax_h3",
+          "source": "pilot",
+          "can_save": true,
+          "deployable": false,
+          "needs": [
+            "hf_token"
+          ],
+          "parameters_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "preset": {
+                "default": "minimax-h3-studio",
+                "enum": [
+                  "minimax-h3-studio",
+                  "minimax-h3-storyboard",
+                  "minimax-h3-hero-full",
+                  "minimax-h3-turbo"
+                ],
+                "title": "Preset",
+                "type": "string"
+              }
+            },
+            "title": "MiniMax",
+            "type": "object"
+          }
+        },
+        {
+          "kind": "llama_cpp",
+          "source": "pilot",
+          "can_save": true,
+          "deployable": true,
+          "needs": [],
+          "parameters_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "model_file": {
+                "maxLength": 160,
+                "minLength": 6,
+                "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]*\\.gguf$",
+                "title": "Model File",
+                "type": "string"
+              },
+              "context_size": {
+                "default": 4096,
+                "maximum": 131072,
+                "minimum": 512,
+                "title": "Context Size",
+                "type": "integer"
+              },
+              "gpu_layers": {
+                "default": 99,
+                "maximum": 999,
+                "minimum": 0,
+                "title": "Gpu Layers",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "model_file"
+            ],
+            "title": "Llama",
+            "type": "object"
+          }
+        },
+        {
+          "kind": "jupyter",
+          "source": "pilot",
+          "can_save": true,
+          "deployable": true,
+          "needs": [],
+          "parameters_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "interface": {
+                "default": "lab",
+                "enum": [
+                  "lab",
+                  "notebook"
+                ],
+                "title": "Interface",
+                "type": "string"
+              },
+              "idle_minutes": {
+                "default": 30,
+                "maximum": 120,
+                "minimum": 1,
+                "title": "Idle Minutes",
+                "type": "integer"
+              }
+            },
+            "title": "Jupyter",
+            "type": "object"
+          }
+        }
+      ],
+      "total": 5
+    }
+  },
+  "post_telegram_test": {
+    "response": {
+      "id": "demo",
+      "ok": true
+    }
+  }
+}

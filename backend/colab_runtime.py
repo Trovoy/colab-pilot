@@ -1,0 +1,792 @@
+"""Opt-in live Colab GPU scheduling and Pilot-owned runtime lifecycle."""
+
+import asyncio
+import hashlib
+import json
+from datetime import timedelta
+from math import ceil
+from random import random
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4, uuid5
+
+import requests
+from colab_cli import client
+from google.auth.exceptions import RefreshError, TransportError
+from google.auth.transport.requests import AuthorizedSession
+from google.oauth2.credentials import Credentials
+from pydantic import BaseModel
+
+import billing
+import colab_exec
+import deployments
+from colab_attempt import SingleAttempt, retry_seconds
+from models import (
+    AttemptRecord,
+    Deployment,
+    Metrics,
+    Rate,
+    Session,
+    Stage,
+    StageName,
+    Task,
+    Template,
+)
+from runtime import add, validate
+from scheduler import attempt, retry_delay
+from storage import Problem, now
+
+
+class OwnedEndpoint(BaseModel):
+    id: str
+    account_id: str
+    endpoint: str
+    task_id: str
+    start_balance_cu: float | None = None
+    proxy_url: str | None = None
+
+
+class LiveSession(AuthorizedSession):
+    def request(self, method, url, **kwargs):
+        parsed = urlsplit(url)
+        allowed = (
+            method == "GET"
+            and url
+            in {
+                "https://openidconnect.googleapis.com/v1/userinfo",
+                "https://colab.research.google.com/tun/m/ccu-info",
+                "https://colab.research.google.com/tun/m/assignments",
+            }
+        ) or (
+            method in {"GET", "POST"}
+            and parsed.scheme == "https"
+            and parsed.netloc == "colab.research.google.com"
+            and (
+                parsed.path == "/tun/m/assign"
+                or parsed.path.startswith("/tun/m/unassign/")
+            )
+        )
+        if not allowed:
+            raise Problem("forbidden", 403)
+        timeout = 90 if method == "POST" and parsed.path == "/tun/m/assign" else 30
+        kwargs.update(timeout=timeout, allow_redirects=False)
+        return super().request(method, url, **kwargs)
+
+
+def session_id_for(account_id, endpoint):
+    return hashlib.sha256(f"{account_id}/{endpoint}".encode()).hexdigest()[:32]
+
+
+def attempt_id(task):
+    return uuid5(UUID(task.id), str(task.attempts)).hex
+
+
+def unavailable_rate():
+    return Rate(source="unavailable", cu_per_hour=None, observed_at=None)
+
+
+def empty_metrics():
+    return Metrics(**dict.fromkeys(Metrics.model_fields.keys() - {"source"}))
+
+
+def finish(store, task, status, error=None):
+    task.status = status
+    task.error = error
+    task.finished_at = now()
+    task.next_attempt_at = None
+    return store.transition(
+        task, "task.updated" if status == "cancelled" else "task." + status, False
+    )
+
+
+def record_result(store, task, result=None):
+    record = store.get(AttemptRecord, attempt_id(task), False)
+    if not record:
+        return
+    record.status = task.status
+    record.finished_at = now()
+    record.error = task.error
+    record.next_attempt_at = task.next_attempt_at
+    if result and result.observed is not None:
+        record.observed_count = len(result.observed)
+    if result and result.allocation:
+        record.allocated_gpu = result.allocation.gpu
+        record.vram_mib = result.allocation.vram_mib
+    store.save(record)
+
+
+class ColabRuntime:
+    def __init__(self, access):
+        self.access = access
+        self.db = access.db
+        self._deploy_tasks: set[str] = set()
+
+    def _executor(self, session_id):
+        info = self.access.proxy_for(session_id)
+        if not info:
+            self.access.cache = None
+            self.access.read()
+            info = self.access.proxy_for(session_id)
+        if not info:
+            raise Problem("provider_unavailable", 503)
+        return colab_exec.RuntimeExecutor(info[0], info[1])
+
+    def _arm_watchdog_sync(self, session_id):
+        with self.db.transaction() as store:
+            session = store.get(Session, session_id, False)
+            if not session or session.status == "released":
+                return
+            expires = min(session.stop_at, session.claim_by or session.stop_at)
+            hard_stop = session.stop_at
+        try:
+            executor = self._executor(session_id)
+            ok, _ = colab_exec.arm_watchdog(
+                executor, session_id, expires.timestamp(), hard_stop.timestamp()
+            )
+            status = "armed" if ok else "failed"
+        except Exception:  # noqa: BLE001
+            status = "failed"
+        with self.db.transaction(True) as store:
+            current = store.get(Session, session_id, False)
+            if current and current.status != "released":
+                current.watchdog = status
+                store.transition(current, "session.updated", True)
+
+    def _renew_watchdog_sync(self, session_id, expires_at):
+        try:
+            executor = self._executor(session_id)
+            ok, _ = colab_exec.renew_watchdog(
+                executor, session_id, expires_at.timestamp()
+            )
+            status = "armed" if ok else "failed"
+        except Exception:  # noqa: BLE001
+            status = "failed"
+        with self.db.transaction(True) as store:
+            current = store.get(Session, session_id, False)
+            if current and current.status != "released":
+                current.watchdog = status
+                store.save(current, True)
+
+    def _create_deployment(
+        self, store, session_id, template_id, config=None, automatic=False
+    ):
+        session = store.get(Session, session_id, False)
+        owned = store.get(OwnedEndpoint, session_id, False)
+        if not session or not owned or session.ownership != "pilot":
+            raise Problem("ownership_unknown", 403)
+        if session.status != ("unclaimed" if automatic else "active"):
+            raise Problem()
+        if deployments.running(store, session_id):
+            raise Problem()
+        if config is None:
+            if not template_id:
+                raise Problem("invalid_request", 422)
+            config = deployments.configuration(store.get(Template, template_id))
+        deployments.validate(config)
+        at = now()
+        stages = [Stage(name=name, status="pending") for name in StageName]
+        item = Deployment(
+            id=uuid4().hex,
+            session_id=session_id,
+            template_id=template_id,
+            status="running",
+            configuration=config,
+            stages=stages,
+            created_at=at,
+            finished_at=None,
+            error=None,
+        )
+        return store.transition(item, "deployment.started", False, "running")
+
+    def start_deployment(self, request, data):
+        if not self.access.allow_allocate:
+            raise Problem("unsupported", 501)
+        return self.db.mutate(
+            request,
+            data,
+            lambda s: self._create_deployment(s, data.session_id, data.template_id),
+        )
+
+    def cancel_deployment(self, request, id):
+        if not self.access.allow_allocate:
+            raise Problem("unsupported", 501)
+        return self.db.mutate(
+            request,
+            None,
+            lambda store: deployments.cancel(store, store.get(Deployment, id)),
+        )
+
+    def redeploy(self, request, id):
+        if not self.access.allow_allocate:
+            raise Problem("unsupported", 501)
+
+        def repeat(store):
+            item = store.get(Deployment, id)
+            return self._create_deployment(
+                store, item.session_id, item.template_id, item.configuration
+            )
+
+        return self.db.mutate(request, None, repeat)
+
+    def _execute_deployment_sync(self, dep_id):
+        with self.db.transaction() as store:
+            dep = store.get(Deployment, dep_id, False)
+            if not dep or dep.status != "running":
+                return
+            session_id = dep.session_id
+            config = dep.configuration
+
+        def on_stage(stage_name, status, detail):
+            with self.db.transaction(True) as store:
+                current = store.get(Deployment, dep_id, False)
+                if not current or current.status != "running":
+                    return False
+                at = now()
+                for stage in current.stages:
+                    if stage.name == stage_name:
+                        stage.status = status
+                        if status == "running" and not stage.started_at:
+                            stage.started_at = at
+                        if status in ("succeeded", "failed", "cancelled"):
+                            stage.finished_at = at
+                        if status == "failed":
+                            stage.error = "provider_unavailable"
+                        break
+                store.transition(
+                    current,
+                    "deployment.updated",
+                    False,
+                    f"{stage_name.value}: {status}"
+                    + (f" ({detail})" if detail else ""),
+                )
+            return True
+
+        failed_reason = None
+        try:
+            executor = self._executor(session_id)
+            ok = colab_exec.run_deployment_stages(executor, config, on_stage)
+            if not ok:
+                failed_reason = "deployment_failed"
+        except Exception as exc:  # noqa: BLE001
+            failed_reason = str(exc)[:200] or "deployment_failed"
+
+        should_release = False
+        with self.db.transaction(True) as store:
+            current = store.get(Deployment, dep_id, False)
+            if not current or current.status != "running":
+                return
+            current.finished_at = now()
+            if failed_reason:
+                current.status = "failed"
+                current.error = "provider_unavailable"
+                store.transition(current, "deployment.failed", False, failed_reason)
+                should_release = store.settings().release_on_deploy_failure
+            else:
+                current.status = "succeeded"
+                store.transition(current, "deployment.succeeded", False, "succeeded")
+        if should_release:
+            try:
+                self.release_owned(session_id)
+            except Problem:
+                pass
+
+    def _credentials(self):
+        vault = self.access.vault()
+        if not vault:
+            raise Problem("auth_expired", 403)
+        raw, email = json.loads(self.access.cipher.decrypt(vault.ciphertext.encode()))
+        creds = Credentials.from_authorized_user_info(json.loads(raw))
+        return vault.id, email, raw, creds
+
+    def _save_if_refreshed(self, vault_id, email, raw, creds):
+        if creds.to_json() != raw:
+            with self.db.transaction(True) as store:
+                store.save(self.access.seal(vault_id, creds, email))
+
+    def _unassign_remote(self, endpoint):
+        vault_id, email, raw, creds = self._credentials()
+        with LiveSession(creds) as session:
+            from google_access import SILENT
+
+            api = client.Client(client.Prod(), session, logger=SILENT)
+            api.unassign(endpoint)
+        self._save_if_refreshed(vault_id, email, raw, creds)
+        self.access.cache = None
+
+    def preflight(self, data):
+        with self.db.transaction() as store:
+            config = store.settings()
+            busy = bool(store.active(Task))
+            retry_at = store.retry_at(data.account_id)
+        policy = data.policy or config.policy
+        validate(policy)
+        account, inventory = self.access.read()
+        if not account or data.account_id != account.id:
+            raise Problem("not_found", 404)
+        report = billing.evaluate(
+            "colab",
+            account,
+            len(inventory),
+            config,
+            policy,
+            {},
+            busy=busy,
+            allow_allocate=self.access.allow_allocate,
+        )
+        report.retry_at = retry_at
+        if retry_at:
+            report.allowed = False
+            report.blockers = list(dict.fromkeys([*report.blockers, "rate_limited"]))
+        return report
+
+    def schedule(self, request, data, *, deadline=None):
+        if not self.access.allow_allocate:
+            raise Problem("unsupported", 501)
+        report = self.preflight(data)
+
+        def create(store):
+            store.check_throttle(data.account_id)
+            if not report.allowed:
+                raise Problem(report.blockers[0])
+            policy = data.policy or store.settings().policy
+            at = now()
+            if deadline is not None:
+                if deadline <= at:
+                    raise Problem("timeout")
+                policy.max_wait_seconds = ceil((deadline - at).total_seconds())
+            task = Task(
+                id=uuid4().hex,
+                account_id=data.account_id,
+                policy=policy,
+                template_id=data.template_id,
+                status="queued",
+                created_at=at,
+                deadline=deadline or add(at, policy.max_wait_seconds),
+                next_attempt_at=at,
+                attempts=0,
+                current_gpu=None,
+                session_id=None,
+                error=None,
+                finished_at=None,
+            )
+            return store.transition(task, "task.started", True)
+
+        return self.db.mutate(request, data, create)
+
+    def control(self, request, id, action):
+        if not self.access.allow_allocate:
+            raise Problem("unsupported", 501)
+
+        def change(store):
+            task = store.get(Task, id)
+            if task.status == "reconciling" and action == "cancel":
+                return finish(store, task, "cancelled")
+            if task.status not in ("queued", "waiting", "paused"):
+                raise Problem()
+            if now() >= task.deadline:
+                return finish(store, task, "timed_out", "timeout")
+            if action == "cancel":
+                return finish(store, task, "cancelled")
+            if action == "pause" and task.status != "paused":
+                task.status = "paused"
+            elif action == "resume" and task.status == "paused":
+                task.status = (
+                    "queued"
+                    if not task.next_attempt_at or task.next_attempt_at <= now()
+                    else "waiting"
+                )
+            else:
+                raise Problem()
+            return store.transition(task, "task.updated", True)
+
+        return self.db.mutate(request, None, change)
+
+    def release_owned(self, session_id):
+        with self.db.transaction(True) as store:
+            session = store.get(Session, session_id, False)
+            owned = store.get(OwnedEndpoint, session_id, False)
+            if not session or not owned or session.ownership != "pilot":
+                raise Problem("ownership_unknown", 403)
+            if session.status == "released":
+                return session
+            session.status = "releasing"
+            store.transition(session, "session.updated", True)
+            endpoint = owned.endpoint
+
+        try:
+            self._unassign_remote(endpoint)
+        except (
+            client.ColabRequestError,
+            requests.RequestException,
+            RefreshError,
+            TransportError,
+            ValueError,
+        ) as exc:
+            if (
+                isinstance(exc, client.ColabRequestError)
+                and exc.response is not None
+                and exc.response.status_code == 404
+            ):
+                pass
+            else:
+                raise Problem("provider_unavailable", 503) from None
+
+        with self.db.transaction(True) as store:
+            session = store.get(Session, session_id)
+            at = now()
+            if session.started_at:
+                session.uptime_seconds = max(
+                    0, int((at - session.started_at).total_seconds())
+                )
+            session.status = "released"
+            session.ended_at = at
+            session.claim_by = None
+            session.stop_at = None
+            return store.transition(session, "session.released", False)
+
+    def manage(self, request, id, action, body=None):
+        if not self.access.allow_allocate:
+            raise Problem("unsupported", 501)
+        if action == "stop":
+            with self.db.transaction() as store:
+                session = store.get(Session, id, False)
+                owned = store.get(OwnedEndpoint, id, False)
+                if not session or not owned or session.ownership != "pilot":
+                    raise Problem("ownership_unknown", 403)
+                already = session.status == "released"
+            if not already:
+                self.release_owned(id)
+            return self.db.mutate(request, None, lambda s: s.get(Session, id))
+
+        def update(store):
+            session = store.get(Session, id, False)
+            owned = store.get(OwnedEndpoint, id, False)
+            if not session or not owned or session.ownership != "pilot":
+                raise Problem("ownership_unknown", 403)
+            if session.status not in ("unclaimed", "active"):
+                raise Problem()
+            at = now()
+            if (session.stop_at and session.stop_at <= at) or (
+                session.claim_by and session.claim_by <= at
+            ):
+                raise Problem()
+            if action == "claim" and session.status == "unclaimed":
+                session.status = "active"
+                session.claim_by = None
+            elif action == "extend" and session.status == "active":
+                session.stop_at = add(session.stop_at, body.minutes * 60)
+            else:
+                raise Problem()
+            return store.transition(session, "session.updated", True)
+
+        result = self.db.mutate(request, body, update)
+        if isinstance(result, Session) and result.stop_at:
+            self._renew_watchdog_sync(result.id, result.stop_at)
+        return result
+
+    def _reserve(self):
+        with self.db.transaction(True) as store:
+            at = now()
+            session = store.active(Session)
+            if session:
+                owned = store.get(OwnedEndpoint, session.id, False)
+                if not owned or session.ownership != "pilot":
+                    return ("none", None)
+                return ("session", (session, owned))
+            task = store.active(Task)
+            if not task or task.status == "reconciling":
+                return ("none", None)
+            if task.status == "requesting":
+                task.status = "reconciling"
+                task.error = "allocation_uncertain"
+                record_result(store, task)
+                store.transition(task, "task.updated", True)
+                return ("none", None)
+            if task.deadline <= at:
+                finish(store, task, "timed_out", "timeout")
+                return ("none", None)
+            if task.status == "paused" or (
+                task.next_attempt_at and task.next_attempt_at > at
+            ):
+                return ("none", None)
+            until = store.retry_at(task.account_id)
+            if until:
+                task.next_attempt_at = min(task.deadline, until)
+                store.save(task, True)
+                return ("none", None)
+            return ("task", task)
+
+    async def _poll_session(self, session, owned):
+        at = now()
+        should_release = False
+        if (session.stop_at and session.stop_at <= at) or (
+            session.claim_by and session.claim_by <= at
+        ):
+            should_release = True
+        try:
+            account, inventory = await asyncio.to_thread(self.access.read)
+        except Problem:
+            if should_release:
+                await asyncio.to_thread(self.release_owned, session.id)
+            return
+        remote_ids = {item.id for item in inventory}
+        if session.id not in remote_ids:
+            with self.db.transaction(True) as store:
+                current = store.get(Session, session.id, False)
+                if current and current.status != "released":
+                    current.status = "released"
+                    current.ended_at = at
+                    current.claim_by = None
+                    current.stop_at = None
+                    store.emit("session.disconnected", current.id)
+                    store.transition(current, "session.released", False)
+            return
+        remote_item = next((i for i in inventory if i.id == session.id), None)
+        need_watchdog = False
+        pending_dep_id = None
+        with self.db.transaction(True) as store:
+            current = store.get(Session, session.id, False)
+            if not current or current.status == "released":
+                return
+            config = store.settings()
+            if current.started_at:
+                current.uptime_seconds = max(
+                    0, int((at - current.started_at).total_seconds())
+                )
+            if remote_item and remote_item.region and not current.region:
+                current.region = remote_item.region
+            if account and account.assignment_count == 1:
+                current.rate = account.rate
+            if (
+                account
+                and account.balance_cu is not None
+                and owned.start_balance_cu is not None
+            ):
+                spent = max(0.0, round(owned.start_balance_cu - account.balance_cu, 4))
+                current.estimated_cu = spent
+                if (
+                    account.balance_cu <= config.reserve_cu
+                    or spent >= config.max_session_cu
+                ):
+                    should_release = True
+            need_watchdog = not should_release and current.watchdog == "unavailable"
+            running_dep = deployments.running(store, current.id)
+            if running_dep and running_dep.id not in self._deploy_tasks:
+                pending_dep_id = running_dep.id
+            store.save(current, True)
+            deadline = min(current.stop_at, current.claim_by or current.stop_at)
+            if not should_release and deadline <= at + timedelta(minutes=5):
+                limit = deadline.isoformat()
+                row = store.sql(
+                    "SELECT payload FROM records WHERE kind='Warning' AND id=:id",
+                    id=current.id,
+                ).scalar()
+                if row != limit:
+                    store.sql(
+                        "INSERT OR REPLACE INTO records(kind,id,payload) VALUES('Warning',:id,:deadline)",
+                        id=current.id,
+                        deadline=limit,
+                    )
+                    store.emit("session.stopping", current.id)
+        if should_release:
+            await asyncio.to_thread(self.release_owned, session.id)
+            return
+        if need_watchdog:
+            await asyncio.to_thread(self._arm_watchdog_sync, session.id)
+        if pending_dep_id:
+            self._deploy_tasks.add(pending_dep_id)
+
+            async def _run(did):
+                try:
+                    await asyncio.to_thread(self._execute_deployment_sync, did)
+                finally:
+                    self._deploy_tasks.discard(did)
+
+            asyncio.create_task(_run(pending_dep_id))
+
+    async def _dispatch_task(self, task):
+        try:
+            account, inventory = await asyncio.to_thread(self.access.read)
+        except Problem as exc:
+            with self.db.transaction(True) as store:
+                current = store.active(Task)
+                if not current or current.id != task.id:
+                    return
+                if exc.status == 429:
+                    delay = retry_seconds(exc.retry_after) or 60
+                    store.defer(current.account_id, delay)
+                    current.status = "waiting"
+                    current.error = "rate_limited"
+                    current.next_attempt_at = min(current.deadline, add(now(), delay))
+                    store.transition(current, "task.updated", True)
+                elif exc.code in ("auth_expired", "permission_denied"):
+                    finish(store, current, "failed", exc.code)
+            return
+        with self.db.transaction(True) as store:
+            current = store.active(Task)
+            if not current or current.id != task.id:
+                return
+            if not account or account.id != current.account_id:
+                finish(store, current, "failed", "auth_expired")
+                return
+            report = billing.evaluate(
+                "colab",
+                account,
+                len(inventory),
+                store.settings(),
+                current.policy,
+                {},
+                allow_allocate=self.access.allow_allocate,
+            )
+            if not report.allowed:
+                if "low_balance" in report.blockers:
+                    store.emit("account.low_balance", account.id)
+                finish(store, current, "failed", report.blockers[0])
+                return
+            at = now()
+            if current.status not in ("queued", "waiting"):
+                return
+            if current.deadline <= at:
+                finish(store, current, "timed_out", "timeout")
+                return
+            choices = current.policy.priority
+            current.current_gpu = choices[current.attempts % len(choices)].gpu
+            current.attempts += 1
+            current.next_attempt_at = None
+            current.error = None
+            current.status = "requesting"
+            store.save(
+                AttemptRecord(
+                    id=attempt_id(current),
+                    task_id=current.id,
+                    number=current.attempts,
+                    gpu=current.current_gpu,
+                    status=current.status,
+                    started_at=at,
+                )
+            )
+            reserved = store.transition(current, "task.updated", True)
+
+        vault_id, email, raw, creds = await asyncio.to_thread(self._credentials)
+        from google_access import SILENT
+
+        with LiveSession(creds) as http:
+            api = client.Client(client.Prod(), http, logger=SILENT)
+            provider = SingleAttempt(api, attempt_id(reserved), {})
+            result = await attempt(
+                provider,
+                reserved.policy,
+                reserved.attempts - 1,
+                (reserved.deadline - now()).total_seconds(),
+            )
+        await asyncio.to_thread(self._save_if_refreshed, vault_id, email, raw, creds)
+        self.access.cache = None
+
+        if result.error == "hardware_mismatch" and result.allocation:
+            try:
+                await asyncio.to_thread(
+                    self._unassign_remote, result.allocation.endpoint
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        with self.db.transaction(True) as store:
+            current = store.active(Task)
+            if (
+                not current
+                or current.id != reserved.id
+                or current.status != "requesting"
+                or current.attempts != reserved.attempts
+            ):
+                return
+            at = now()
+            if result.retry_after is not None:
+                store.defer(current.account_id, result.retry_after)
+            if result.error == "hardware_mismatch":
+                finish(store, current, "failed", result.error)
+            elif (
+                result.state == "reconciling"
+                and result.observed == ()
+                and at < current.deadline
+            ):
+                # Inventory check confirmed 0 assignments on Google; safe to backoff & retry.
+                remaining = (current.deadline - at).total_seconds()
+                delay = min(
+                    retry_delay(current.policy, current.attempts - 1, None, random()),
+                    remaining,
+                )
+                current.status = "waiting"
+                current.error = "capacity_exhausted"
+                current.next_attempt_at = min(current.deadline, add(at, delay))
+                store.transition(current, "task.updated", True)
+            elif result.state == "reconciling":
+                current.status = "reconciling"
+                current.error = result.error
+                store.transition(current, "task.updated", True)
+            elif at >= current.deadline and result.allocation:
+                current.status = "reconciling"
+                current.error = "allocation_uncertain"
+                store.transition(current, "task.updated", True)
+            elif at >= current.deadline or result.state == "timed_out":
+                finish(store, current, "timed_out", "timeout")
+            elif result.state == "failed":
+                finish(store, current, "failed", result.error)
+            elif result.state != "succeeded":
+                current.status = result.state
+                current.error = result.error
+                current.next_attempt_at = (
+                    min(current.deadline, add(at, result.delay))
+                    if result.delay
+                    else None
+                )
+                store.transition(current, "task.updated", True)
+            else:
+                config = store.settings()
+                sid = session_id_for(current.account_id, result.allocation.endpoint)
+                current.session_id = sid
+                finish(store, current, "succeeded")
+                store.save(
+                    OwnedEndpoint(
+                        id=sid,
+                        account_id=current.account_id,
+                        endpoint=result.allocation.endpoint,
+                        task_id=current.id,
+                        start_balance_cu=account.balance_cu,
+                    )
+                )
+                session = Session(
+                    id=sid,
+                    task_id=current.id,
+                    account_id=current.account_id,
+                    ownership="pilot",
+                    status="unclaimed",
+                    gpu=result.allocation.gpu,
+                    region=None,
+                    metrics=empty_metrics(),
+                    rate=unavailable_rate(),
+                    estimated_cu=0.0,
+                    started_at=at,
+                    uptime_seconds=0,
+                    claim_by=add(at, config.claim_minutes * 60),
+                    stop_at=add(at, config.run_minutes * 60),
+                    ended_at=None,
+                    watchdog="unavailable",
+                    access="unavailable",
+                )
+                store.transition(session, "session.updated", True)
+                if current.template_id:
+                    self._create_deployment(
+                        store, sid, current.template_id, automatic=True
+                    )
+            record_result(store, current, result)
+
+    async def tick(self):
+        kind, payload = await asyncio.to_thread(self._reserve)
+        if kind == "session":
+            await self._poll_session(*payload)
+        elif kind == "task":
+            await self._dispatch_task(payload)
+
+    async def worker(self):
+        while True:
+            await self.tick()
+            await asyncio.sleep(2)

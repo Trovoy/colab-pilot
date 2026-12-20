@@ -1,0 +1,11 @@
+services:
+  backend:
+    environment:
+      PILOT_PROBE_DIR: /run/pilot-probes
+    volumes:
+      - type: bind
+        source: ./probes
+        target: /run/pilot-probes
+        read_only: true
+        bind:
+          create_host_path: false

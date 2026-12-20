@@ -1,0 +1,182 @@
+{
+  "ErrorCode": [
+    "unauthorized",
+    "forbidden",
+    "invalid_request",
+    "not_found",
+    "conflict",
+    "idempotency_conflict",
+    "capacity_exhausted",
+    "quota_exceeded",
+    "permission_denied",
+    "network_error",
+    "auth_expired",
+    "rate_limited",
+    "low_balance",
+    "rate_unknown",
+    "rate_exceeded",
+    "hardware_mismatch",
+    "ownership_unknown",
+    "allocation_uncertain",
+    "plugin_untrusted",
+    "deployment_failed",
+    "unsupported",
+    "timeout",
+    "provider_unavailable",
+    "internal_error"
+  ],
+  "EventType": [
+    "task.started",
+    "task.updated",
+    "task.succeeded",
+    "task.timed_out",
+    "task.failed",
+    "deployment.started",
+    "deployment.updated",
+    "deployment.cancelled",
+    "deployment.succeeded",
+    "deployment.failed",
+    "account.low_balance",
+    "account.auth_expired",
+    "session.updated",
+    "session.stopping",
+    "session.disconnected",
+    "session.released",
+    "log.created",
+    "settings.updated",
+    "template.updated",
+    "resync_required"
+  ],
+  "Gpu": [
+    "T4",
+    "L4",
+    "G4",
+    "A100",
+    "H100"
+  ],
+  "DeploymentState": [
+    "pending",
+    "running",
+    "succeeded",
+    "failed",
+    "cancelled"
+  ],
+  "Kind": [
+    "clean",
+    "comfyui",
+    "minimax_h3",
+    "llama_cpp",
+    "jupyter",
+    "plugin"
+  ],
+  "SessionState": [
+    "verifying",
+    "unclaimed",
+    "active",
+    "releasing",
+    "released",
+    "disconnected",
+    "unknown"
+  ],
+  "StageName": [
+    "acquire_runtime",
+    "check_hardware",
+    "install_dependencies",
+    "download_model",
+    "start_service",
+    "health_check",
+    "complete"
+  ],
+  "TaskState": [
+    "queued",
+    "requesting",
+    "waiting",
+    "paused",
+    "reconciling",
+    "succeeded",
+    "failed",
+    "timed_out",
+    "cancelled"
+  ],
+  "Notification": [
+    "task.started",
+    "task.succeeded",
+    "task.timed_out",
+    "task.failed",
+    "deployment.started",
+    "deployment.succeeded",
+    "deployment.failed",
+    "account.low_balance",
+    "account.auth_expired",
+    "session.stopping",
+    "session.disconnected",
+    "session.released"
+  ],
+  "Log.level": [
+    "info",
+    "warning",
+    "error"
+  ],
+  "Health.status": [
+    "ok",
+    "degraded"
+  ],
+  "Health.provider": [
+    "disabled",
+    "mock",
+    "colab"
+  ],
+  "Account.status": [
+    "connected",
+    "expired",
+    "unavailable"
+  ],
+  "Metrics.source": [
+    "unavailable",
+    "mock",
+    "operator_ssh"
+  ],
+  "Rate.source": [
+    "estimated",
+    "measured",
+    "provider_reported",
+    "unavailable"
+  ],
+  "Session.ownership": [
+    "pilot",
+    "external",
+    "unknown"
+  ],
+  "Session.watchdog": [
+    "unavailable",
+    "armed",
+    "failed"
+  ],
+  "Session.access": [
+    "unavailable",
+    "private_tunnel"
+  ],
+  "Stage.status": [
+    "pending",
+    "running",
+    "succeeded",
+    "failed",
+    "skipped",
+    "cancelled"
+  ],
+  "Preflight.provider": [
+    "mock",
+    "colab"
+  ],
+  "analytics.group_by": [
+    "gpu",
+    "hour",
+    "day",
+    "month",
+    "weekday_hour"
+  ],
+  "analytics.metric": [
+    "tasks",
+    "attempts"
+  ]
+}

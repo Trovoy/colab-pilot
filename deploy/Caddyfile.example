@@ -1,0 +1,8 @@
+# Minimal Caddy HTTPS reverse proxy for Colab Pilot.
+# Replace pilot.example.com with your domain pointed at this VPS.
+# Caddy automatically issues and renews Let's Encrypt TLS certificates
+# and forwards both HTTP API and WebSocket traffic to the web container.
+
+pilot.example.com {
+    reverse_proxy 127.0.0.1:18766
+}

@@ -1,0 +1,38 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Frontend / Node
+**/node_modules/
+**/dist/
+*.tsbuildinfo
+.vite/
+coverage/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+!frontend/.env.example
+secrets/
+**/secrets/
+*credentials*.json
+*.pem
+*.key
+sessions.json
+
+# Runtime data, databases & backups
+*.sqlite*
+*.db*
+/data/
+/backups/
+**/backups/
+/probes/
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
