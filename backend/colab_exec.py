@@ -134,6 +134,16 @@ print(out)
 """
 
 
+def probe_vram(executor: RuntimeExecutor, gpu: str) -> int | None:
+    ok, output = executor.run_python(_hardware_code(), timeout=20.0)
+    if not ok:
+        return None
+    match = re.fullmatch(r"([^,\n]+),\s*(\d+)\s*MiB", output.strip())
+    if not match or not re.search(rf"\b{re.escape(gpu)}\b", match[1], re.I):
+        return None
+    return int(match[2]) or None
+
+
 def _install_code(kind: Kind) -> str | None:
     if kind == Kind.CLEAN:
         return None

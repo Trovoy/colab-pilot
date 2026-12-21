@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from math import ceil
 from random import random
 from urllib.parse import urlsplit
@@ -23,6 +23,7 @@ from colab_attempt import SingleAttempt, retry_seconds
 from models import (
     AttemptRecord,
     Deployment,
+    Gpu,
     Metrics,
     Rate,
     Session,
@@ -32,7 +33,7 @@ from models import (
     Template,
 )
 from runtime import add, validate
-from scheduler import attempt, retry_delay
+from scheduler import Allocation, Result, attempt, retry_delay
 from storage import Problem, now
 
 
@@ -43,6 +44,18 @@ class OwnedEndpoint(BaseModel):
     task_id: str
     start_balance_cu: float | None = None
     proxy_url: str | None = None
+
+
+class PendingHardware(BaseModel):
+    id: str
+    endpoint: str
+    gpu: Gpu
+    allocated_at: datetime
+    balance: float | None
+    retry_at: datetime | None = None
+    release_reason: str | None = None
+    vram_mib: int | None = None
+    release_sent: bool = False
 
 
 class LiveSession(AuthorizedSession):
@@ -302,8 +315,10 @@ class ColabRuntime:
             with self.db.transaction(True) as store:
                 store.save(self.access.seal(vault_id, creds, email))
 
-    def _unassign_remote(self, endpoint):
+    def _unassign_remote(self, endpoint, account_id):
         vault_id, email, raw, creds = self._credentials()
+        if vault_id != account_id:
+            raise Problem("ownership_unknown", 403)
         with LiveSession(creds) as session:
             from google_access import SILENT
 
@@ -413,7 +428,7 @@ class ColabRuntime:
             endpoint = owned.endpoint
 
         try:
-            self._unassign_remote(endpoint)
+            self._unassign_remote(endpoint, owned.account_id)
         except (
             client.ColabRequestError,
             requests.RequestException,
@@ -496,6 +511,13 @@ class ColabRuntime:
             if not task or task.status == "reconciling":
                 return ("none", None)
             if task.status == "requesting":
+                pending = store.get(PendingHardware, attempt_id(task), False)
+                if pending:
+                    if store.retry_at(task.account_id) or (
+                        pending.retry_at and pending.retry_at > at
+                    ):
+                        return ("none", None)
+                    return ("hardware", (task, pending))
                 task.status = "reconciling"
                 task.error = "allocation_uncertain"
                 record_result(store, task)
@@ -678,17 +700,121 @@ class ColabRuntime:
                 reserved.attempts - 1,
                 (reserved.deadline - now()).total_seconds(),
             )
-        await asyncio.to_thread(self._save_if_refreshed, vault_id, email, raw, creds)
         self.access.cache = None
+        if result.allocation:
+            pending = PendingHardware(
+                id=attempt_id(reserved),
+                endpoint=result.allocation.endpoint,
+                gpu=result.allocation.gpu,
+                allocated_at=now(),
+                balance=account.balance_cu,
+                vram_mib=result.allocation.vram_mib,
+            )
+            with self.db.transaction(True) as store:
+                store.save(pending)
+            await asyncio.to_thread(
+                self._save_if_refreshed, vault_id, email, raw, creds
+            )
+            await self._verify_hardware(reserved, pending)
+            return
+        await asyncio.to_thread(self._save_if_refreshed, vault_id, email, raw, creds)
+        self._complete_attempt(reserved, result, account.balance_cu)
 
-        if result.error == "hardware_mismatch" and result.allocation:
+    async def _verify_hardware(self, task, pending):
+        target = task.policy.priority[(task.attempts - 1) % len(task.policy.priority)]
+        floor = max(target.min_vram_mib, task.policy.min_vram_mib)
+        sid = session_id_for(task.account_id, pending.endpoint)
+        with self.db.transaction() as store:
+            settings = store.settings()
+        cutoff = min(
+            task.deadline,
+            add(
+                pending.allocated_at,
+                min(90, settings.run_minutes * 60, settings.claim_minutes * 60),
+            ),
+        )
+        if not pending.release_reason and pending.gpu != target.gpu:
+            pending.release_reason = "hardware_mismatch"
+        if (
+            floor
+            and not pending.release_reason
+            and pending.vram_mib is None
+            and now() < cutoff
+        ):
             try:
-                await asyncio.to_thread(
-                    self._unassign_remote, result.allocation.endpoint
+                executor = await asyncio.to_thread(self._executor, sid)
+                pending.vram_mib = await asyncio.to_thread(
+                    colab_exec.probe_vram, executor, pending.gpu.value
                 )
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - kernel startup errors are transient
                 pass
+        allocation = Allocation(pending.endpoint, pending.gpu, pending.vram_mib)
+        if not pending.release_reason:
+            if now() >= task.deadline:
+                pending.release_reason = "timeout"
+            elif now() >= cutoff:
+                pending.release_reason = "provider_unavailable"
+            elif floor and pending.vram_mib is None:
+                pending.retry_at = min(cutoff, add(now(), 10))
+                with self.db.transaction(True) as store:
+                    store.save(pending)
+                return
+            elif floor and pending.vram_mib < floor:
+                pending.release_reason = "hardware_mismatch"
+            else:
+                self._complete_attempt(
+                    task,
+                    Result("succeeded", allocation=allocation),
+                    pending.balance,
+                    pending,
+                )
+                return
 
+        # Persist the decision before the remote side effect. Never re-admit this endpoint.
+        self._defer_hardware(pending, 30)
+        try:
+            if pending.release_sent:
+                self.access.cache = None
+                account, inventory = await asyncio.to_thread(self.access.read)
+                if not account or account.id != task.account_id:
+                    return
+                pending.release_sent = not any(s.id == sid for s in inventory)
+            if not pending.release_sent:
+                pending.release_sent = True
+                self._defer_hardware(pending, 30)
+                await asyncio.to_thread(
+                    self._unassign_remote, pending.endpoint, task.account_id
+                )
+                self.access.cache = None
+                account, inventory = await asyncio.to_thread(self.access.read)
+                if (
+                    not account
+                    or account.id != task.account_id
+                    or any(s.id == sid for s in inventory)
+                ):
+                    return
+        except client.ColabRequestError as exc:
+            if exc.response is not None and exc.response.status_code == 429:
+                delay = retry_seconds(exc.response.headers.get("Retry-After")) or 60
+                with self.db.transaction(True) as store:
+                    store.defer(task.account_id, delay)
+            return
+        except (Problem, OSError, RefreshError, TransportError, ValueError):
+            return
+        reason = pending.release_reason
+        if reason == "hardware_mismatch":
+            delay = retry_delay(task.policy, task.attempts - 1, None, random())
+            result = Result("waiting", reason, delay=delay, allocation=allocation)
+        else:
+            result = Result("failed", reason, allocation=allocation)
+        self._complete_attempt(task, result, pending.balance, pending)
+
+    def _defer_hardware(self, pending, seconds):
+        pending.retry_at = add(now(), seconds)
+        with self.db.transaction(True) as store:
+            store.save(pending)
+
+    def _complete_attempt(self, reserved, result, balance, pending=None):
         with self.db.transaction(True) as store:
             current = store.active(Task)
             if (
@@ -701,9 +827,12 @@ class ColabRuntime:
             at = now()
             if result.retry_after is not None:
                 store.defer(current.account_id, result.retry_after)
-            if result.error == "hardware_mismatch":
-                finish(store, current, "failed", result.error)
-            elif (
+            if pending:
+                store.sql(
+                    "DELETE FROM records WHERE kind='PendingHardware' AND id=:id",
+                    id=pending.id,
+                )
+            if (
                 result.state == "reconciling"
                 and result.observed == ()
                 and at < current.deadline
@@ -722,11 +851,9 @@ class ColabRuntime:
                 current.status = "reconciling"
                 current.error = result.error
                 store.transition(current, "task.updated", True)
-            elif at >= current.deadline and result.allocation:
-                current.status = "reconciling"
-                current.error = "allocation_uncertain"
-                store.transition(current, "task.updated", True)
-            elif at >= current.deadline or result.state == "timed_out":
+            elif (
+                at >= current.deadline and result.state != "succeeded"
+            ) or result.state == "timed_out":
                 finish(store, current, "timed_out", "timeout")
             elif result.state == "failed":
                 finish(store, current, "failed", result.error)
@@ -741,6 +868,7 @@ class ColabRuntime:
                 store.transition(current, "task.updated", True)
             else:
                 config = store.settings()
+                at = pending.allocated_at if pending else at
                 sid = session_id_for(current.account_id, result.allocation.endpoint)
                 current.session_id = sid
                 finish(store, current, "succeeded")
@@ -750,7 +878,7 @@ class ColabRuntime:
                         account_id=current.account_id,
                         endpoint=result.allocation.endpoint,
                         task_id=current.id,
-                        start_balance_cu=account.balance_cu,
+                        start_balance_cu=balance,
                     )
                 )
                 session = Session(
@@ -783,6 +911,8 @@ class ColabRuntime:
         kind, payload = await asyncio.to_thread(self._reserve)
         if kind == "session":
             await self._poll_session(*payload)
+        elif kind == "hardware":
+            await self._verify_hardware(*payload)
         elif kind == "task":
             await self._dispatch_task(payload)
 

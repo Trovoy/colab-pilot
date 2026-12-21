@@ -11,6 +11,8 @@ from google.oauth2.credentials import Credentials
 import colab_runtime as cr
 import google_access as ga
 from main import create_app
+from models import ErrorCode
+from scheduler import Rejected
 from storage import now
 from test_integrations import authorize
 from test_runtime import TASK, TOKEN, send
@@ -323,3 +325,107 @@ def test_region_parsing_and_real_deploy_and_watchdog(tmp_path, monkeypatch):
             for s in final["stages"]
         )
         assert any("127.0.0.1" in code for code in executed)
+
+
+def reserve_default_a100(c, monkeypatch):
+    account = authorize(c)
+    send(c, TASK, {"account_id": account})
+    runtime = c.app.state.bot.access.runtime
+
+    async def unavailable(self, gpu):
+        raise Rejected(ErrorCode.CAPACITY_EXHAUSTED)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cr.SingleAttempt, "allocate", unavailable)
+        for expected in ("G4", "H100"):
+            asyncio.run(runtime.tick())
+            with runtime.db.transaction(True) as store:
+                task = store.active(cr.Task)
+                assert task.current_gpu == expected and task.status == "waiting"
+                assert task.next_attempt_at > now()
+                task.next_attempt_at = now()
+                store.save(task, True)
+    return runtime
+
+
+def test_default_a100_measured_after_restart(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    readings = iter(["not ready", "NVIDIA A100-SXM4-80GB, 81920 MiB"])
+
+    def probe(self, code, **kw):
+        assert "nvidia-smi" in code
+        return True, next(readings)
+
+    monkeypatch.setattr(cr.colab_exec.RuntimeExecutor, "run_python", probe)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = reserve_default_a100(c, monkeypatch)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction(True) as store:
+            pending = store.all(cr.PendingHardware)[0]
+            pending.retry_at = None
+            store.save(pending)
+            assert store.active(cr.Task).status == "requesting"
+        assert not state["unassigned"]
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            assert store.active(cr.Session).gpu == "A100"
+            assert store.all(cr.AttemptRecord)[0].vram_mib == 81920
+            assert not store.all(cr.PendingHardware)
+        assert len(state["assigned"]) == 1
+        assert not state["unassigned"]
+
+
+def test_default_a100_40g_retries_only_after_release(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    monkeypatch.setattr(
+        cr.colab_exec.RuntimeExecutor,
+        "run_python",
+        lambda *a, **kw: (True, "NVIDIA A100-SXM4-40GB, 40536 MiB"),
+    )
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = reserve_default_a100(c, monkeypatch)
+
+        def offline(*args):
+            raise OSError()
+
+        with monkeypatch.context() as m:
+            m.setattr(runtime, "_unassign_remote", offline)
+            asyncio.run(runtime.tick())
+        with runtime.db.transaction(True) as store:
+            assert store.active(cr.Task).status == "requesting"
+            pending = store.all(cr.PendingHardware)[0]
+            pending.retry_at = None
+            store.save(pending)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            task = store.active(cr.Task)
+            assert task.status == "waiting" and task.error == "hardware_mismatch"
+            assert task.next_attempt_at > now()
+            assert store.all(cr.AttemptRecord)[0].vram_mib == 40536
+        assert state["unassigned"] == ["m-s-a100-live"]
+        assert len(state["assigned"]) == 1
+
+
+def test_unreadable_vram_expires_without_reallocation(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    monkeypatch.setattr(
+        cr.colab_exec.RuntimeExecutor,
+        "run_python",
+        lambda *a, **kw: (False, "unavailable"),
+    )
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = reserve_default_a100(c, monkeypatch)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction(True) as store:
+            pending = store.all(cr.PendingHardware)[0]
+            pending.retry_at = None
+            pending.allocated_at -= timedelta(seconds=100)
+            store.save(pending)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            assert store.all(cr.Task)[0].error == "provider_unavailable"
+            assert not store.active(cr.Task)
+        assert state["unassigned"] == ["m-s-a100-live"]
+        assert len(state["assigned"]) == 1
