@@ -3,8 +3,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from aiogram.types import ForceReply
 
-from models import Task
-from telegram_bot import format_task_progress, wait_value
+from models import Gpu, Task
+from telegram_bot import BOT_MENU, format_task_progress, wait_value
 from test_colab_live import fake_live_google, live_alloc_client
 from test_integrations import authorize, message
 from test_runtime import client, send
@@ -79,6 +79,22 @@ def test_buttons_and_resume(tmp_path, config):
         assert active(c).deadline == final.deadline
     with client(tmp_path) as c:
         assert active(c).deadline == final.deadline
+
+
+@pytest.mark.parametrize("gpu", list(Gpu))
+def test_gpu_command(tmp_path, monkeypatch, config, gpu):
+    fake = fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        authorize(c)
+        bot = enable(c)
+        assert gpu.value.lower() in {item.command for item in BOT_MENU}
+        bot.process(message(1, f"/{gpu.value} 0m"))
+        assert not active(c)
+        bot.process(message(2, f"/{gpu.value} 30m"))
+        task = active(c)
+        assert [choice.gpu for choice in task.policy.priority] == [gpu]
+        assert task.policy.max_wait_seconds == 1800
+        assert fake["assigned"] == []
 
 
 def test_live_path(tmp_path, monkeypatch, config):
