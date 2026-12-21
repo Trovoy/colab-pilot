@@ -410,9 +410,12 @@ def test_default_a100_40g_retries_only_after_release(tmp_path, monkeypatch):
         with monkeypatch.context() as m:
             m.setattr(runtime, "_unassign_remote", offline)
             asyncio.run(runtime.tick())
+        # A missing inventory entry after an unsuccessful unassign is not an ACK.
+        state["assignments"].clear()
         with runtime.db.transaction(True) as store:
             assert store.active(cr.Task).status == "requesting"
             pending = store.all(cr.PendingHardware)[0]
+            assert not pending.release_acknowledged
             pending.retry_at = None
             store.save(pending)
         asyncio.run(runtime.tick())
@@ -561,7 +564,8 @@ def test_long_cooldown_records_overdue_cleanup(tmp_path, monkeypatch):
         assert len(state["assigned"]) == 1
 
 
-def test_same_notebook_recovers_late_assignment(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cancel", [False, True])
+def test_same_notebook_recovers_late_assignment(tmp_path, monkeypatch, cancel):
     state = fake_live_google(monkeypatch)
     original = cr.LiveSession.request
     hashes = []
@@ -586,12 +590,40 @@ def test_same_notebook_recovers_late_assignment(tmp_path, monkeypatch):
             assert task.status == "reconciling"
             task.next_attempt_at = now()
             store.save(task, True)
+        if cancel:
+            assert send(c, f"{TASK}/{task.id}/cancel")["status"] == "reconciling"
         asyncio.run(runtime.tick())
         with runtime.db.transaction() as store:
-            assert store.active(cr.Session).gpu == "G4"
+            if cancel:
+                assert not store.active(cr.Session)
+                assert store.get(cr.Task, task.id).status == "cancelled"
+                assert not store.all(cr.CancelIntent)
+                assert state["unassigned"] == ["m-s-g4-live"]
+            else:
+                assert store.active(cr.Session).gpu == "G4"
             assert not store.active(cr.Task)
         assert len(hashes) == 3 and len(set(hashes)) == 1
         assert len(state["assigned"]) == 1
+
+
+def test_one_empty_snapshot_keeps_owned_session(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        assignment = state["assignments"].pop()
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            session = store.active(cr.Session)
+            assert store.get(cr.OwnedEndpoint, session.id).missing_since
+        state["assignments"].append(assignment)
+        runtime.access.cache = None
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            assert store.active(cr.Session).id == session.id
+            assert not store.get(cr.OwnedEndpoint, session.id).missing_since
+        assert not state["unassigned"]
 
 
 def test_verified_empty_returns_to_backoff(tmp_path, monkeypatch):
@@ -669,3 +701,19 @@ def test_release_respects_retry_after(tmp_path, monkeypatch):
             store.save(owned)
         asyncio.run(runtime.tick())
         assert state["unassigned"] == []
+
+
+def test_claim_wins_over_stale_expiry_snapshot(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        kind, (session, owned) = runtime._reserve()
+        assert kind == "session"
+        send(c, f"/api/v1/sessions/{session.id}/claim")
+        session.claim_by = now() - timedelta(seconds=1)
+        asyncio.run(runtime._poll_session(session, owned))
+        assert not state["unassigned"]
+        with runtime.db.transaction() as store:
+            assert store.active(cr.Session).status == "active"

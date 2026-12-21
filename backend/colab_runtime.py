@@ -46,6 +46,11 @@ class OwnedEndpoint(BaseModel):
     start_balance_cu: float | None = None
     proxy_url: str | None = None
     release_retry_at: datetime | None = None
+    missing_since: datetime | None = None
+
+
+class CancelIntent(BaseModel):
+    id: str
 
 
 class PendingHardware(BaseModel):
@@ -57,7 +62,7 @@ class PendingHardware(BaseModel):
     retry_at: datetime | None = None
     release_reason: str | None = None
     vram_mib: int | None = None
-    release_sent: bool = False
+    release_acknowledged: bool = False
     protected: bool = False
 
 
@@ -105,6 +110,10 @@ def empty_metrics():
 
 
 def finish(store, task, status, error=None):
+    if status == "cancelled":
+        store.sql(
+            "DELETE FROM records WHERE kind='CancelIntent' AND id=:id", id=task.id
+        )
     task.status = status
     task.error = error
     task.finished_at = now()
@@ -392,7 +401,9 @@ class ColabRuntime:
         def change(store):
             task = store.get(Task, id)
             if task.status == "reconciling" and action == "cancel":
-                return finish(store, task, "cancelled")
+                # Keep the slot until a delayed assignment is accounted for.
+                store.save(CancelIntent(id=task.id))
+                return task
             if task.status not in ("queued", "waiting", "paused"):
                 raise Problem()
             if now() >= task.deadline:
@@ -413,17 +424,22 @@ class ColabRuntime:
 
         return self.db.mutate(request, None, change)
 
-    def release_owned(self, session_id):
+    def release_owned(self, session_id, *, only_if_expired=False):
         with self._release_lock:
-            return self._release_once(session_id)
+            return self._release_once(session_id, only_if_expired)
 
-    def _release_once(self, session_id):
+    def _release_once(self, session_id, only_if_expired):
         with self.db.transaction(True) as store:
             session = store.get(Session, session_id, False)
             owned = store.get(OwnedEndpoint, session_id, False)
             if not session or not owned or session.ownership != "pilot":
                 raise Problem("ownership_unknown", 403)
             if session.status == "released":
+                return session
+            if only_if_expired and not any(
+                deadline and deadline <= now()
+                for deadline in (session.stop_at, session.claim_by)
+            ):
                 return session
             if session.status != "releasing":
                 session.status = "releasing"
@@ -605,6 +621,7 @@ class ColabRuntime:
             record = store.get(AttemptRecord, attempt_id(task), False)
             if not record:
                 return
+            cancelling = store.get(CancelIntent, current.id, False) is not None
             previous_count = record.observed_count
             record.observed_count = len(inventory)
             store.save(record)
@@ -618,6 +635,7 @@ class ColabRuntime:
                     endpoint=lookup.endpoint,
                     gpu=remote.gpu,
                     allocated_at=record.started_at,
+                    release_reason="cancelled" if cancelling else None,
                     balance=account.balance_cu,
                 )
                 store.save(pending)
@@ -639,7 +657,9 @@ class ColabRuntime:
                 and lookup.acc.upper() == task.current_gpu.value
                 and lookup.variant == client.Variant.GPU
             ):
-                if now() >= current.deadline:
+                if cancelling:
+                    finish(store, current, "cancelled")
+                elif now() >= current.deadline:
                     finish(store, current, "timed_out", "timeout")
                 else:
                     delay = retry_delay(task.policy, task.attempts - 1, None, random())
@@ -663,18 +683,29 @@ class ColabRuntime:
         if (session.stop_at and session.stop_at <= at) or (
             session.claim_by and session.claim_by <= at
         ):
-            should_release = True
+            await asyncio.to_thread(
+                self.release_owned, session.id, only_if_expired=True
+            )
+            return
         try:
             account, inventory = await asyncio.to_thread(self.access.read)
         except Problem:
-            if should_release:
-                await asyncio.to_thread(self.release_owned, session.id)
+            return
+        if not account or account.id != session.account_id:
             return
         remote_ids = {item.id for item in inventory}
         if session.id not in remote_ids:
             with self.db.transaction(True) as store:
                 current = store.get(Session, session.id, False)
-                if current and current.status != "released":
+                if current and current.status not in ("releasing", "released"):
+                    if owned.missing_since is None:
+                        owned.missing_since = at
+                        store.save(owned)
+                        return
+                    if at < add(
+                        owned.missing_since, 20
+                    ) or account.assignment_count != len(inventory):
+                        return
                     current.status = "released"
                     current.ended_at = at
                     current.claim_by = None
@@ -687,8 +718,11 @@ class ColabRuntime:
         pending_dep_id = None
         with self.db.transaction(True) as store:
             current = store.get(Session, session.id, False)
-            if not current or current.status == "released":
+            if not current or current.status in ("releasing", "released"):
                 return
+            if owned.missing_since:
+                owned.missing_since = None
+                store.save(owned)
             config = store.settings()
             if current.started_at:
                 current.uptime_seconds = max(
@@ -935,26 +969,24 @@ class ColabRuntime:
                 return
         self._defer_hardware(pending, 30)
         try:
-            if pending.release_sent:
-                self.access.cache = None
-                account, inventory = await asyncio.to_thread(self.access.read)
-                if not account or account.id != task.account_id:
-                    return
-                pending.release_sent = not any(s.id == sid for s in inventory)
-            if not pending.release_sent:
-                pending.release_sent = True
+            if not pending.release_acknowledged:
+                try:
+                    await asyncio.to_thread(
+                        self._unassign_remote, pending.endpoint, task.account_id
+                    )
+                except client.ColabRequestError as exc:
+                    if exc.response is None or exc.response.status_code != 404:
+                        raise
+                pending.release_acknowledged = True
                 self._defer_hardware(pending, 30)
-                await asyncio.to_thread(
-                    self._unassign_remote, pending.endpoint, task.account_id
-                )
-                self.access.cache = None
-                account, inventory = await asyncio.to_thread(self.access.read)
-                if (
-                    not account
-                    or account.id != task.account_id
-                    or any(s.id == sid for s in inventory)
-                ):
-                    return
+            self.access.cache = None
+            account, inventory = await asyncio.to_thread(self.access.read)
+            if not account or account.id != task.account_id:
+                return
+            if any(s.id == sid for s in inventory):
+                pending.release_acknowledged = False
+                self._defer_hardware(pending, 30)
+                return
         except client.ColabRequestError as exc:
             if exc.response is not None and exc.response.status_code == 429:
                 delay = retry_seconds(exc.response.headers.get("Retry-After")) or 60
@@ -964,7 +996,9 @@ class ColabRuntime:
         except (Problem, OSError, RefreshError, TransportError, ValueError):
             return
         reason = pending.release_reason
-        if reason == "hardware_mismatch":
+        if reason == "cancelled":
+            result = Result("cancelled", allocation=allocation)
+        elif reason == "hardware_mismatch":
             delay = retry_delay(task.policy, task.attempts - 1, None, random())
             result = Result("waiting", reason, delay=delay, allocation=allocation)
         else:
@@ -994,7 +1028,9 @@ class ColabRuntime:
                     "DELETE FROM records WHERE kind='PendingHardware' AND id=:id",
                     id=pending.id,
                 )
-            if result.state == "reconciling":
+            if result.state == "cancelled":
+                finish(store, current, "cancelled")
+            elif result.state == "reconciling":
                 current.next_attempt_at = add(at, 30)
                 current.status = "reconciling"
                 current.error = result.error
