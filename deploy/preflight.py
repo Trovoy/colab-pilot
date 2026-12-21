@@ -30,7 +30,10 @@ def inspect_config(config):
 
     require(config.get("name") == "colab-pilot", "unexpected project name")
     services = config["services"]
-    require(set(services) <= {"backend", "web"} and "backend" in services, "unexpected services")
+    require(
+        set(services) <= {"backend", "web"} and "backend" in services,
+        "unexpected services",
+    )
     app = services["backend"]
     require(
         app.get("read_only")
@@ -126,9 +129,13 @@ def inspect_config(config):
             and not directory.is_symlink()
             and not directory.stat().st_mode & 0o022
             and readable_by_backend(directory, directory=True)
-            and (not sys.platform.startswith("linux") or (
-                directory.stat().st_gid == 10001 and directory.stat().st_mode & 0o2000
-            )),
+            and (
+                not sys.platform.startswith("linux")
+                or (
+                    directory.stat().st_gid == 10001
+                    and directory.stat().st_mode & 0o2000
+                )
+            ),
             "invalid or writable probe mount",
         )
     secret_mount = mounts.get("/run/pilot")
@@ -163,7 +170,8 @@ def inspect_config(config):
         )
         if path.is_file():
             require(
-                readable_by_backend(path.parent, directory=True) and readable_by_backend(path),
+                readable_by_backend(path.parent, directory=True)
+                and readable_by_backend(path),
                 "container user 10001 cannot read " + name,
             )
             require(not path.stat().st_mode & 0o007, "world-accessible " + name)
