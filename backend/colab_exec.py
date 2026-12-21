@@ -105,13 +105,21 @@ def renew_watchdog(
     executor: RuntimeExecutor,
     session_id: str,
     expires_epoch: float,
+    *,
+    extend: bool = False,
 ) -> tuple[bool, str]:
-    lease = json.dumps({"owner": session_id, "expires": float(expires_epoch)})
+    payload = {"owner": session_id, "expires": float(expires_epoch)}
+    if extend:
+        payload["extend_to"] = float(expires_epoch)
+    lease = json.dumps(payload)
     code = f"""
-import os
+import json, os, time
 from pathlib import Path
 
 lease = Path({WATCHDOG_LEASE!r})
+previous = json.loads(lease.read_text(encoding="utf8"))
+if previous["owner"] != {session_id!r} or previous["expires"] <= time.time():
+    raise RuntimeError("Lease expired or owner changed")
 tmp = lease.with_suffix(".tmp")
 tmp.write_text({lease!r}, encoding="utf8")
 os.chmod(tmp, 0o600)

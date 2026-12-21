@@ -3,13 +3,14 @@
 import asyncio
 import hashlib
 import json
+import logging
+import threading
 from datetime import datetime, timedelta
 from math import ceil
 from random import random
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4, uuid5
 
-import requests
 from colab_cli import client
 from google.auth.exceptions import RefreshError, TransportError
 from google.auth.transport.requests import AuthorizedSession
@@ -44,6 +45,7 @@ class OwnedEndpoint(BaseModel):
     task_id: str
     start_balance_cu: float | None = None
     proxy_url: str | None = None
+    release_retry_at: datetime | None = None
 
 
 class PendingHardware(BaseModel):
@@ -56,6 +58,7 @@ class PendingHardware(BaseModel):
     release_reason: str | None = None
     vram_mib: int | None = None
     release_sent: bool = False
+    protected: bool = False
 
 
 class LiveSession(AuthorizedSession):
@@ -131,6 +134,8 @@ class ColabRuntime:
     def __init__(self, access):
         self.access = access
         self.db = access.db
+        self._lease_lock = threading.Lock()
+        self._release_lock = threading.Lock()
         self._deploy_tasks: set[str] = set()
 
     def _executor(self, session_id):
@@ -143,41 +148,34 @@ class ColabRuntime:
             raise Problem("provider_unavailable", 503)
         return colab_exec.RuntimeExecutor(info[0], info[1])
 
-    def _arm_watchdog_sync(self, session_id):
-        with self.db.transaction() as store:
-            session = store.get(Session, session_id, False)
-            if not session or session.status == "released":
-                return
-            expires = min(session.stop_at, session.claim_by or session.stop_at)
-            hard_stop = session.stop_at
-        try:
-            executor = self._executor(session_id)
-            ok, _ = colab_exec.arm_watchdog(
-                executor, session_id, expires.timestamp(), hard_stop.timestamp()
-            )
-            status = "armed" if ok else "failed"
-        except Exception:  # noqa: BLE001
-            status = "failed"
-        with self.db.transaction(True) as store:
-            current = store.get(Session, session_id, False)
-            if current and current.status != "released":
-                current.watchdog = status
-                store.transition(current, "session.updated", True)
-
-    def _renew_watchdog_sync(self, session_id, expires_at):
-        try:
-            executor = self._executor(session_id)
-            ok, _ = colab_exec.renew_watchdog(
-                executor, session_id, expires_at.timestamp()
-            )
-            status = "armed" if ok else "failed"
-        except Exception:  # noqa: BLE001
-            status = "failed"
-        with self.db.transaction(True) as store:
-            current = store.get(Session, session_id, False)
-            if current and current.status != "released":
-                current.watchdog = status
-                store.save(current, True)
+    def _sync_watchdog(self, session_id, *, extend=False):
+        with self._lease_lock:
+            with self.db.transaction() as store:
+                session = store.get(Session, session_id, False)
+                if not session or session.status not in ("unclaimed", "active"):
+                    return
+                expires = min(session.stop_at, session.claim_by or session.stop_at)
+            try:
+                executor = self._executor(session_id)
+                if session.watchdog == "armed":
+                    ok, _ = colab_exec.renew_watchdog(
+                        executor, session_id, expires.timestamp(), extend=extend
+                    )
+                else:
+                    ok, _ = colab_exec.arm_watchdog(
+                        executor,
+                        session_id,
+                        expires.timestamp(),
+                        session.stop_at.timestamp(),
+                    )
+            except Exception:  # noqa: BLE001 - never log proxy credentials
+                ok = False
+            with self.db.transaction(True) as store:
+                current = store.get(Session, session_id, False)
+                if current and current.status in ("unclaimed", "active"):
+                    current.watchdog = "armed" if ok else "failed"
+                    store.transition(current, "session.updated", True)
+                    return current
 
     def _create_deployment(
         self, store, session_id, template_id, config=None, automatic=False
@@ -416,6 +414,10 @@ class ColabRuntime:
         return self.db.mutate(request, None, change)
 
     def release_owned(self, session_id):
+        with self._release_lock:
+            return self._release_once(session_id)
+
+    def _release_once(self, session_id):
         with self.db.transaction(True) as store:
             session = store.get(Session, session_id, False)
             owned = store.get(OwnedEndpoint, session_id, False)
@@ -423,15 +425,25 @@ class ColabRuntime:
                 raise Problem("ownership_unknown", 403)
             if session.status == "released":
                 return session
-            session.status = "releasing"
-            store.transition(session, "session.updated", True)
+            if session.status != "releasing":
+                session.status = "releasing"
+                store.transition(session, "session.stopping", True)
+            if owned.release_retry_at and owned.release_retry_at > now():
+                return session
+            until = store.retry_at(owned.account_id)
+            if until:
+                owned.release_retry_at = until
+                store.save(owned)
+                return session
+            owned.release_retry_at = add(now(), 15)
+            store.save(owned)
             endpoint = owned.endpoint
 
         try:
             self._unassign_remote(endpoint, owned.account_id)
         except (
             client.ColabRequestError,
-            requests.RequestException,
+            OSError,
             RefreshError,
             TransportError,
             ValueError,
@@ -443,6 +455,17 @@ class ColabRuntime:
             ):
                 pass
             else:
+                if (
+                    isinstance(exc, client.ColabRequestError)
+                    and exc.response is not None
+                    and exc.response.status_code == 429
+                ):
+                    with self.db.transaction(True) as store:
+                        store.defer(
+                            owned.account_id,
+                            retry_seconds(exc.response.headers.get("Retry-After"))
+                            or 60,
+                        )
                 raise Problem("provider_unavailable", 503) from None
 
         with self.db.transaction(True) as store:
@@ -495,7 +518,7 @@ class ColabRuntime:
 
         result = self.db.mutate(request, body, update)
         if isinstance(result, Session) and result.stop_at:
-            self._renew_watchdog_sync(result.id, result.stop_at)
+            return self._sync_watchdog(result.id, extend=action == "extend") or result
         return result
 
     def _reserve(self):
@@ -508,14 +531,20 @@ class ColabRuntime:
                     return ("none", None)
                 return ("session", (session, owned))
             task = store.active(Task)
-            if not task or task.status == "reconciling":
+            if not task:
                 return ("none", None)
+            if task.status == "reconciling":
+                if store.retry_at(task.account_id) or (
+                    task.next_attempt_at and task.next_attempt_at > at
+                ):
+                    return ("none", None)
+                task.next_attempt_at = add(at, 30)
+                store.save(task, True)
+                return ("reconcile", task)
             if task.status == "requesting":
                 pending = store.get(PendingHardware, attempt_id(task), False)
                 if pending:
-                    if store.retry_at(task.account_id) or (
-                        pending.retry_at and pending.retry_at > at
-                    ):
+                    if pending.retry_at and pending.retry_at > at:
                         return ("none", None)
                     return ("hardware", (task, pending))
                 task.status = "reconciling"
@@ -537,7 +566,98 @@ class ColabRuntime:
                 return ("none", None)
             return ("task", task)
 
+    def _lookup_attempt(self, task):
+        from google_access import SILENT
+
+        vault_id, email, raw, creds = self._credentials()
+        if vault_id != task.account_id:
+            raise Problem("ownership_unknown", 403)
+        with LiveSession(creds) as http:
+            api = client.Client(client.Prod(), http, logger=SILENT)
+            result = api._get_assignment(
+                notebook_hash=UUID(attempt_id(task)),
+                variant=client.Variant.GPU,
+                accelerator=client.Accelerator(task.current_gpu.value),
+            )
+        self._save_if_refreshed(vault_id, email, raw, creds)
+        return result
+
+    async def _reconcile(self, task):
+        # Match the original notebook hash, never infer ownership from a GPU name.
+        self.access.cache = None
+        account, inventory = await asyncio.to_thread(self.access.read)
+        if not account or account.id != task.account_id:
+            return
+        try:
+            lookup = await asyncio.to_thread(self._lookup_attempt, task)
+        except client.ColabRequestError as exc:
+            if exc.response is not None and exc.response.status_code == 429:
+                with self.db.transaction(True) as store:
+                    store.defer(
+                        task.account_id,
+                        retry_seconds(exc.response.headers.get("Retry-After")) or 60,
+                    )
+            return
+        with self.db.transaction(True) as store:
+            current = store.active(Task)
+            if not current or current.id != task.id or current.status != "reconciling":
+                return
+            record = store.get(AttemptRecord, attempt_id(task), False)
+            if not record:
+                return
+            previous_count = record.observed_count
+            record.observed_count = len(inventory)
+            store.save(record)
+            if isinstance(lookup, client.Assignment):
+                sid = session_id_for(task.account_id, lookup.endpoint)
+                remote = next((s for s in inventory if s.id == sid), None)
+                if not remote or not remote.gpu:
+                    return
+                pending = PendingHardware(
+                    id=record.id,
+                    endpoint=lookup.endpoint,
+                    gpu=remote.gpu,
+                    allocated_at=record.started_at,
+                    balance=account.balance_cu,
+                )
+                store.save(pending)
+                current.status = "requesting"
+                current.error = None
+                current.next_attempt_at = None
+                store.transition(current, "task.updated", True)
+            elif inventory or account.assignment_count:
+                if current.error != "ownership_unknown":
+                    current.error = "ownership_unknown"
+                    store.transition(current, "task.updated", True)
+                return
+            elif (
+                previous_count == 0
+                and record.finished_at
+                and now() >= add(record.finished_at, 60)
+                and lookup.token
+                and lookup.nbh == client.uuid_to_web_safe_base64(UUID(record.id))
+                and lookup.acc.upper() == task.current_gpu.value
+                and lookup.variant == client.Variant.GPU
+            ):
+                if now() >= current.deadline:
+                    finish(store, current, "timed_out", "timeout")
+                else:
+                    delay = retry_delay(task.policy, task.attempts - 1, None, random())
+                    current.status = "waiting"
+                    current.error = "network_error"
+                    current.next_attempt_at = min(current.deadline, add(now(), delay))
+                    store.transition(current, "task.updated", True)
+                record_result(store, current)
+                return
+            else:
+                return
+        await self._verify_hardware(current, pending, lookup.runtime_proxy_info)
+
     async def _poll_session(self, session, owned):
+        if session.status == "releasing":
+            if not owned.release_retry_at or owned.release_retry_at <= now():
+                await asyncio.to_thread(self.release_owned, session.id)
+            return
         at = now()
         should_release = False
         if (session.stop_at and session.stop_at <= at) or (
@@ -613,7 +733,7 @@ class ColabRuntime:
             await asyncio.to_thread(self.release_owned, session.id)
             return
         if need_watchdog:
-            await asyncio.to_thread(self._arm_watchdog_sync, session.id)
+            await asyncio.to_thread(self._sync_watchdog, session.id)
         if pending_dep_id:
             self._deploy_tasks.add(pending_dep_id)
 
@@ -715,17 +835,18 @@ class ColabRuntime:
             await asyncio.to_thread(
                 self._save_if_refreshed, vault_id, email, raw, creds
             )
-            await self._verify_hardware(reserved, pending)
+            await self._verify_hardware(reserved, pending, provider.proxy)
             return
         await asyncio.to_thread(self._save_if_refreshed, vault_id, email, raw, creds)
         self._complete_attempt(reserved, result, account.balance_cu)
 
-    async def _verify_hardware(self, task, pending):
+    async def _verify_hardware(self, task, pending, proxy=None):
         target = task.policy.priority[(task.attempts - 1) % len(task.policy.priority)]
         floor = max(target.min_vram_mib, task.policy.min_vram_mib)
         sid = session_id_for(task.account_id, pending.endpoint)
         with self.db.transaction() as store:
             settings = store.settings()
+            cooldown = store.retry_at(task.account_id)
         cutoff = min(
             task.deadline,
             add(
@@ -735,17 +856,36 @@ class ColabRuntime:
         )
         if not pending.release_reason and pending.gpu != target.gpu:
             pending.release_reason = "hardware_mismatch"
+        executor = None
         if (
             floor
             and not pending.release_reason
             and pending.vram_mib is None
+            and (not cooldown or proxy)
             and now() < cutoff
         ):
             try:
-                executor = await asyncio.to_thread(self._executor, sid)
-                pending.vram_mib = await asyncio.to_thread(
-                    colab_exec.probe_vram, executor, pending.gpu.value
+                executor = (
+                    colab_exec.RuntimeExecutor(proxy.url, proxy.token)
+                    if proxy
+                    else await asyncio.to_thread(self._executor, sid)
                 )
+                if not pending.protected:
+                    pending.protected, _ = await asyncio.to_thread(
+                        colab_exec.arm_watchdog,
+                        executor,
+                        sid,
+                        cutoff.timestamp(),
+                        add(
+                            pending.allocated_at, settings.run_minutes * 60
+                        ).timestamp(),
+                    )
+                    with self.db.transaction(True) as store:
+                        store.save(pending)
+                if pending.protected and now() < cutoff:
+                    pending.vram_mib = await asyncio.to_thread(
+                        colab_exec.probe_vram, executor, pending.gpu.value
+                    )
             except Exception:  # noqa: BLE001 - kernel startup errors are transient
                 pass
         allocation = Allocation(pending.endpoint, pending.gpu, pending.vram_mib)
@@ -761,7 +901,20 @@ class ColabRuntime:
                 return
             elif floor and pending.vram_mib < floor:
                 pending.release_reason = "hardware_mismatch"
-            else:
+            elif pending.protected:
+                expires = add(
+                    pending.allocated_at,
+                    min(settings.claim_minutes, settings.run_minutes) * 60,
+                )
+                try:
+                    ok, _ = await asyncio.to_thread(
+                        colab_exec.renew_watchdog, executor, sid, expires.timestamp()
+                    )
+                except Exception:  # noqa: BLE001 - do not accept an expiring runtime
+                    ok = False
+                if not ok:
+                    pending.release_reason = "provider_unavailable"
+            if not pending.release_reason:
                 self._complete_attempt(
                     task,
                     Result("succeeded", allocation=allocation),
@@ -771,6 +924,15 @@ class ColabRuntime:
                 return
 
         # Persist the decision before the remote side effect. Never re-admit this endpoint.
+        with self.db.transaction(True) as store:
+            until = store.retry_at(task.account_id)
+            if until:
+                pending.retry_at = until
+                store.save(pending)
+                task.error = "rate_limited"
+                task.next_attempt_at = until
+                store.transition(task, "task.updated", True)
+                return
         self._defer_hardware(pending, 30)
         try:
             if pending.release_sent:
@@ -832,22 +994,8 @@ class ColabRuntime:
                     "DELETE FROM records WHERE kind='PendingHardware' AND id=:id",
                     id=pending.id,
                 )
-            if (
-                result.state == "reconciling"
-                and result.observed == ()
-                and at < current.deadline
-            ):
-                # Inventory check confirmed 0 assignments on Google; safe to backoff & retry.
-                remaining = (current.deadline - at).total_seconds()
-                delay = min(
-                    retry_delay(current.policy, current.attempts - 1, None, random()),
-                    remaining,
-                )
-                current.status = "waiting"
-                current.error = "capacity_exhausted"
-                current.next_attempt_at = min(current.deadline, add(at, delay))
-                store.transition(current, "task.updated", True)
-            elif result.state == "reconciling":
+            if result.state == "reconciling":
+                current.next_attempt_at = add(at, 30)
                 current.status = "reconciling"
                 current.error = result.error
                 store.transition(current, "task.updated", True)
@@ -897,7 +1045,9 @@ class ColabRuntime:
                     claim_by=add(at, config.claim_minutes * 60),
                     stop_at=add(at, config.run_minutes * 60),
                     ended_at=None,
-                    watchdog="unavailable",
+                    watchdog="armed"
+                    if pending and pending.protected
+                    else "unavailable",
                     access="unavailable",
                 )
                 store.transition(session, "session.updated", True)
@@ -911,6 +1061,8 @@ class ColabRuntime:
         kind, payload = await asyncio.to_thread(self._reserve)
         if kind == "session":
             await self._poll_session(*payload)
+        elif kind == "reconcile":
+            await self._reconcile(payload)
         elif kind == "hardware":
             await self._verify_hardware(*payload)
         elif kind == "task":
@@ -918,5 +1070,12 @@ class ColabRuntime:
 
     async def worker(self):
         while True:
-            await self.tick()
-            await asyncio.sleep(2)
+            try:
+                await self.tick()
+            except Exception as exc:  # noqa: BLE001 - retain the supervisor, redact exception text
+                logging.getLogger(__name__).error(
+                    "Scheduler tick failed (%s)", type(exc).__name__
+                )
+                await asyncio.sleep(10)
+            else:
+                await asyncio.sleep(2)

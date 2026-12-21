@@ -55,6 +55,7 @@ class SingleAttempt:
         self.identifier = UUID(identifier)
         self.vram = vram
         self.used = False
+        self.proxy = None
 
     async def allocate(self, gpu):
         if self.used:
@@ -84,6 +85,7 @@ class SingleAttempt:
             if not result.endpoint or result.variant != client.AssignmentVariant.GPU:
                 raise OSError()
             actual = Gpu(result.accelerator.value)
+            self.proxy = getattr(result, "runtime_proxy_info", None)
             return Allocation(result.endpoint, actual, self.vram.get(actual))
         except client.ColabRequestError as exc:
             raise classify(exc, submitted) from None

@@ -700,6 +700,8 @@ class TelegramService:
                         "%H:%M"
                     )
                     extra = f"\n⏰ 自动停止时间：<code>{stop_t}</code>"
+                    if res.watchdog == "failed":
+                        extra += "\n⚠️ 实例内看门狗未确认更新，可能仍按原时间释放。"
                 icon = "🛑" if action == "stop" else "✅"
                 return (
                     f"{icon} <b>实例状态</b>：{zh_state(res.status)}{extra}",

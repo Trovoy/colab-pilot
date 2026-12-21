@@ -1,4 +1,4 @@
-"""Experimental runtime-local lease monitor. Never started by the API.
+"""Runtime-local lease monitor for Pilot-owned sessions.
 
 Only deploy inside an independently verified Pilot-owned Colab runtime.
 The owner writes a private lease file atomically before starting the monitor.
@@ -10,14 +10,20 @@ import time
 from pathlib import Path
 
 
-def deadline(path: Path, owner: str):
+def read_lease(path: Path, owner: str, hard_stop: float):
     payload = json.loads(path.read_text(encoding="utf8"))
     if not owner or payload["owner"] != owner:
         raise ValueError("Wrong runtime")
     expires = float(payload["expires"])
     if not math.isfinite(expires):
         raise ValueError("Invalid deadline")
-    return expires
+    # An ordinary claim/heartbeat cannot move the cap. Explicit extensions
+    # replace both limits atomically and must agree to the second.
+    if "extend_to" in payload:
+        if float(payload["extend_to"]) != expires:
+            raise ValueError("Inconsistent extension")
+        hard_stop = max(hard_stop, expires)
+    return min(hard_stop, expires), hard_stop
 
 
 def monitor(
@@ -32,18 +38,18 @@ def monitor(
 ):
     if not math.isfinite(hard_stop):
         raise ValueError("Invalid limit")
-    expires = min(hard_stop, deadline(path, owner))
+    expires, hard_stop = read_lease(path, owner, hard_stop)
     start = clock()
     base = wall()
     while True:
         current = max(wall(), base + clock() - start)
-        if current >= expires:
-            break
         try:
-            expires = min(hard_stop, deadline(path, owner))
+            expires, hard_stop = read_lease(path, owner, hard_stop)
         except (OSError, ValueError, TypeError, KeyError, OverflowError):
             # A corrupted or missing renewal never extends the previous lease.
             pass
+        if current >= expires:
+            break
         sleep(max(0, min(2, expires - current)))
     for delay in (1, 2, 4):
         try:
