@@ -444,7 +444,11 @@ def router(access):
         def extend(request: Request, id: str, data: Extend):
             return access.runtime.manage(request, id, "extend", data)
 
-    mount_readonly(api, access.db)
+    mount_readonly(
+        api,
+        access.db,
+        session_exists=lambda sid: any(item.id == sid for item in merged_sessions()),
+    )
     templates.mount(
         api,
         access.db,

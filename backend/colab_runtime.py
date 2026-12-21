@@ -586,7 +586,19 @@ class ColabRuntime:
     def manage(self, request, id, action, body=None):
         if not self.access.allow_allocate:
             raise Problem("unsupported", 501)
+        account = inventory = None
         if action == "extend":
+            cached = self.db.replay(request, body)
+            if cached is not None:
+                with self.db.transaction() as store:
+                    current = store.get(Session, id, False)
+                    if not current or current.task_id != cached["task_id"]:
+                        return cached
+                    return (
+                        self._sync_watchdog(id) or current
+                        if current.watchdog == "failed" and current.stop_at
+                        else current
+                    )
             self.access.cache = None
             account, inventory = self.access.read()
 

@@ -205,6 +205,12 @@ def test_live_colab_never_stops_external_session(tmp_path, monkeypatch):
         authorize(c)
         sessions = c.get("/api/v1/sessions").json()["items"]
         assert len(sessions) == 1 and sessions[0]["ownership"] == "external"
+        ext_logs = c.get(f"/api/v1/sessions/{sessions[0]['id']}/logs")
+        assert ext_logs.status_code == 200 and ext_logs.json() == {
+            "total": 0,
+            "items": [],
+        }
+        assert c.get("/api/v1/sessions/nonexistent/logs").status_code == 404
         send(c, f"/api/v1/sessions/{sessions[0]['id']}/stop", status=403)
         send(c, f"/api/v1/sessions/{sessions[0]['id']}/claim", status=403)
         assert state["unassigned"] == []
@@ -915,3 +921,35 @@ def test_explicit_stop_cancels_deployment(tmp_path, monkeypatch):
         )
         send(c, url + "/stop")
         assert c.get("/api/v1/deployments/" + dep["id"]).json()["status"] == "cancelled"
+
+
+def test_extend_idempotent_replay_skips_external_read(tmp_path, monkeypatch):
+    fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        access = c.app.state.bot.access
+        account_id = authorize(c)
+        policy = {"priority": [{"gpu": "T4", "min_vram_mib": 0}], "min_vram_mib": 0}
+        send(c, TASK, {"account_id": account_id, "policy": policy})
+        asyncio.run(access.runtime.tick())
+        sid = c.get("/api/v1/dashboard").json()["session"]["id"]
+        send(c, f"/api/v1/sessions/{sid}/claim")
+        # Ensure live rate is observed once.
+        access.cache = None
+        asyncio.run(access.runtime.tick())
+        key = "extend-replay-idempotency-key"
+        first = send(c, f"/api/v1/sessions/{sid}/extend", {"minutes": 10}, key)
+
+        # Replay with same key and conflict with different payload must not hit Google.
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                access, "read", lambda: pytest.fail("unexpected external read")
+            )
+            replayed = send(c, f"/api/v1/sessions/{sid}/extend", {"minutes": 10}, key)
+            assert replayed["stop_at"] == first["stop_at"]
+            send(
+                c,
+                f"/api/v1/sessions/{sid}/extend",
+                {"minutes": 20},
+                key,
+                status=409,
+            )

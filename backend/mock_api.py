@@ -57,7 +57,7 @@ class Period:
 Window = Annotated[Period, Depends()]
 
 
-def mount_readonly(api, db):
+def mount_readonly(api, db, *, session_exists=None):
     @api.get("/scheduler/tasks/{id}/attempts")
     def attempts(id: str, page: Pagination):
         with db.transaction() as store:
@@ -103,7 +103,13 @@ def mount_readonly(api, db):
                 if "/sessions/" in request.url.path
                 else Deployment
             )
-            store.get(model, id)
+            if model is Session:
+                if not store.get(Session, id, False):
+                    if session_exists and session_exists(id):
+                        return {"total": 0, "items": []}
+                    raise Problem("not_found", 404)
+            else:
+                store.get(model, id)
             where = """ FROM records WHERE kind='Log' AND json_extract(payload,'$.resource_id')=:id"""
             params = {"id": id}
             for op, key, value in [

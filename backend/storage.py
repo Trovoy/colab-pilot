@@ -58,6 +58,27 @@ class Database:
         # Bind the key before OAuth consumes a code. Never store the authorization URL.
         return self.mutate(request, data, None)
 
+    def replay(self, request, data):
+        key = request.headers["idempotency-key"]
+        payload = json.dumps(
+            [
+                request.method,
+                request.url.path,
+                data.model_dump(mode="json") if data else None,
+            ],
+            sort_keys=True,
+        )
+        digest = hashlib.sha256(payload.encode()).hexdigest()
+        with self.transaction() as store:
+            row = store.sql(
+                "SELECT digest,response,expires FROM receipts WHERE key=:key", key=key
+            ).first()
+            if not row or row.expires <= int(time.time()):
+                return None
+            if row.digest != digest or row.response == "null":
+                raise Problem("idempotency_conflict")
+            return json.loads(row.response)
+
     def mutate(self, request, data, operation, *, finalize=False):
         key = request.headers["idempotency-key"]
         payload = json.dumps(
