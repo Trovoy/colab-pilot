@@ -1,5 +1,9 @@
 # Contract changes
 
+## 0.8.0 - 2026-12-21
+
+Document the nine existing session and WebAuthn routes and the pilot_session cookie. These routes do not require Idempotency-Key. Public operations declare security: []. Send browser writes from PILOT_ORIGIN. Passkeys require user verification. Login throttling returns 429 with Retry-After. Analytics returns null for an unknown CU estimate. A live extension can return 409 rate_unknown or low_balance. Cancellation during allocation retains the slot until reconciliation or release finishes.
+
 ## 0.7.0 - 2026-12-20
 
 GET /analytics adds optional metric (tasks by default), timezone (any valid IANA timezone, UTC by default) and gpu. For the heatmap use `?group_by=weekday_hour&metric=attempts&timezone=<IANA>&limit=168`. Each completed successful or capacity-exhausted attempt counts once in its local start hour, including retries on active tasks. Other outcomes are excluded. Average wait measures successful attempt duration in this mode. GPU filters use requested GPU for attempts, first priority for tasks and actual GPU for session usage.

@@ -54,7 +54,11 @@ class Database:
             conn.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
             yield Store(conn, request_id)
 
-    def mutate(self, request, data, operation):
+    def reserve(self, request, data):
+        # Bind the key before OAuth consumes a code. Never store the authorization URL.
+        return self.mutate(request, data, None)
+
+    def mutate(self, request, data, operation, *, finalize=False):
         key = request.headers["idempotency-key"]
         payload = json.dumps(
             [
@@ -74,14 +78,20 @@ class Database:
             if row:
                 if row.digest != digest:
                     raise Problem("idempotency_conflict")
-                return json.loads(row.response)
-            response = operation(store)
+                if row.response != "null":
+                    return json.loads(row.response)
+                if not finalize:
+                    raise Problem("idempotency_conflict")
+                store.sql("DELETE FROM receipts WHERE key=:key", key=key)
+            elif finalize:
+                raise Problem("idempotency_conflict")
+            response = operation(store) if operation else None
             store.sql(
                 "INSERT INTO receipts VALUES(:key,:digest,:expires,:response)",
                 key=key,
                 digest=digest,
                 expires=timestamp + 86400,
-                response=response.model_dump_json(),
+                response=response.model_dump_json() if response else "null",
             )
             return response
 
@@ -171,6 +181,9 @@ class Store:
             payload=item.model_dump_json(exclude={"sequence"}),
         ).lastrowid
         if seq % 100 == 0:
+            self.sql(
+                "DELETE FROM records WHERE kind='Log' AND rowid < (SELECT rowid FROM records WHERE kind='Log' ORDER BY rowid DESC LIMIT 1 OFFSET 9999)"
+            )
             self.sql("DELETE FROM events WHERE sequence<=:cut", cut=seq - 2000)
 
     def transition(self, obj, name, active, message=None):

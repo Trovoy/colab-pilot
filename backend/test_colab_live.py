@@ -338,6 +338,12 @@ def test_region_parsing_and_real_deploy_and_watchdog(tmp_path, monkeypatch):
             for s in final["stages"]
         )
         assert any("127.0.0.1" in code for code in executed)
+        for code in executed:
+            compile(code, "<remote>", "exec")
+        service = next(code for code in executed if "SERVICE_STARTED" in code)
+        assert "--ServerApp.port_retries=0" in service
+        assert "--ServerApp.terminals_enabled=False" in service
+        assert "--ServerApp.shutdown_no_activity_timeout=" in service
 
 
 def reserve_default_a100(c, monkeypatch):
@@ -544,7 +550,7 @@ def test_long_cooldown_records_overdue_cleanup(tmp_path, monkeypatch):
         with runtime.db.transaction(True) as store:
             task = store.active(cr.Task)
             pending = store.all(cr.PendingHardware)[0]
-            assert leases == [pending.allocated_at.timestamp() + 90]
+            assert leases == [pending.allocated_at.timestamp() + 120]
             pending.allocated_at -= timedelta(seconds=100)
             pending.retry_at = None
             store.save(pending)
@@ -717,3 +723,195 @@ def test_claim_wins_over_stale_expiry_snapshot(tmp_path, monkeypatch):
         assert not state["unassigned"]
         with runtime.db.transaction() as store:
             assert store.active(cr.Session).status == "active"
+
+
+def test_live_template_failure_retains_ownership(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        account = authorize(c)
+        for path in ("/api/v1/scheduler/preflight", TASK):
+            send(c, path, {"account_id": account, "template_id": "missing"}, status=404)
+        assert not state["assigned"]
+        tpl = send(
+            c,
+            "/api/v1/templates",
+            {"name": "test", "kind": "jupyter", "parameters": {}},
+        )
+        send(c, TASK, {"account_id": account, "template_id": tpl["id"]})
+
+        def fail(*args, **kwargs):
+            raise ValueError("private")
+
+        monkeypatch.setattr(runtime, "_create_deployment", fail)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            session = store.active(cr.Session)
+            assert session.status == "releasing"
+            assert (
+                store.get(cr.OwnedEndpoint, session.id).endpoint
+                == state["assigned"][0][1]
+            )
+        asyncio.run(runtime.tick())
+        assert state["unassigned"] == [state["assigned"][0][1]]
+
+
+def test_live_unknown_rate_and_stop_key_conflict(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        account = authorize(c)
+        key = "shared-key-abcdef"
+        send(c, TASK, {"account_id": account}, key)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction(True) as store:
+            session = store.active(cr.Session)
+            session.started_at -= timedelta(minutes=5)
+            session.estimated_cu = 2.5
+            store.save(session, True)
+        url = f"/api/v1/sessions/{session.id}"
+        assert c.get(url + "/logs?limit=1").json()["total"] >= 1
+        assert (
+            c.get("/api/v1/history").json()["items"][0]["session"]["estimated_cu"]
+            == 2.5
+        )
+        assert c.get("/api/v1/dashboard").json()["session"]["uptime_seconds"] >= 300
+        assert (
+            c.get("/api/v1/analytics?group_by=gpu").json()["items"][0]["estimated_cu"]
+            is None
+        )
+        send(c, url + "/stop", key=key, status=409)
+        send(c, "/api/v1/auth/google/start", key=key, status=409)
+        assert not state["unassigned"]
+        state["assignments"].clear()
+        runtime.access.cache = None
+        send(c, TASK, {"account_id": account}, status=409)
+
+
+def test_retry_failed_extension_after_restart(tmp_path, monkeypatch):
+    fake_live_google(monkeypatch)
+    calls = []
+
+    def renew(executor, owner, expires, *, extend=False):
+        calls.append((expires, extend))
+        return len(calls) > 1, ""
+
+    monkeypatch.setattr(cr.colab_exec, "renew_watchdog", renew)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            session = store.active(cr.Session)
+        url = f"/api/v1/sessions/{session.id}"
+        send(c, url + "/claim")
+        send(c, url + "/extend", {"minutes": 100000}, status=409)
+        result = send(c, url + "/extend", {"minutes": 10}, "retry-extension-key")
+        assert result["watchdog"] == "failed"
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        with runtime.db.transaction(True) as store:
+            owned = store.get(cr.OwnedEndpoint, session.id)
+            owned.watchdog_retry_at = now()
+            store.save(owned)
+        asyncio.run(runtime.tick())
+        replay = send(c, url + "/extend", {"minutes": 10}, "retry-extension-key")
+        assert replay["stop_at"] == result["stop_at"]
+        assert replay["watchdog"] == "armed"
+        assert calls == [(session.stop_at.timestamp() + 600, True)] * 2
+
+
+def test_budget_survives_topup_and_shrinks_lease(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        for balance in (72, 150, 147):
+            state["balance"] = balance
+            runtime.access.cache = None
+            asyncio.run(runtime.tick())
+            if balance == 72:
+                with runtime.db.transaction() as store:
+                    current = store.active(cr.Session)
+                    assert (current.stop_at - now()).total_seconds() <= 3674
+                    assert current.estimated_cu == 28
+        assert len(state["unassigned"]) == 1
+
+
+def test_telegram_gpu_floor_and_g4_alias():
+    from types import SimpleNamespace
+
+    from models import Policy
+    from telegram_bot import select_gpu
+
+    policy = Policy()
+    select_gpu(policy, "a100")
+    assert policy.priority[0].min_vram_mib == 80000
+    executor = SimpleNamespace(
+        run_python=lambda *a, **kw: (
+            True,
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition, 97200 MiB",
+        )
+    )
+    assert cr.colab_exec.probe_vram(executor, "G4") == 97200
+    assert cr.colab_exec.probe_vram(executor, "A100") is None
+
+
+def test_cancel_pending_hardware_after_restart(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    monkeypatch.setattr(cr.colab_exec, "probe_vram", lambda *args: None)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = reserve_default_a100(c, monkeypatch)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            task = store.active(cr.Task)
+        assert send(c, f"{TASK}/{task.id}/cancel")["status"] == "requesting"
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        with runtime.db.transaction(True) as store:
+            pending = store.all(cr.PendingHardware)[0]
+            pending.retry_at = now()
+            store.save(pending)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            assert store.get(cr.Task, task.id).status == "cancelled"
+            assert not store.all(cr.CancelIntent)
+            assert not store.all(cr.PendingHardware)
+        assert state["unassigned"] == ["m-s-a100-live"]
+
+
+def test_conflicting_oauth_key_never_exchanges_code(tmp_path, monkeypatch):
+    fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        key = "oauth-start-key-123"
+        info = send(c, "/api/v1/auth/google/start", key=key)
+        body = {"flow_id": info["flow_id"], "code": "test-code"}
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ga, "exchange", lambda *args: pytest.fail("unexpected OAuth exchange")
+            )
+            send(c, "/api/v1/auth/google/complete", body, key, status=409)
+        assert send(c, "/api/v1/auth/google/complete", body)["status"] == "connected"
+
+
+def test_explicit_stop_cancels_deployment(tmp_path, monkeypatch):
+    fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            sid = store.active(cr.Session).id
+        url = f"/api/v1/sessions/{sid}"
+        send(c, url + "/claim")
+        tpl = send(
+            c,
+            "/api/v1/templates",
+            {"name": "test", "kind": "jupyter", "parameters": {}},
+        )
+        dep = send(
+            c, "/api/v1/deployments", {"session_id": sid, "template_id": tpl["id"]}
+        )
+        send(c, url + "/stop")
+        assert c.get("/api/v1/deployments/" + dep["id"]).json()["status"] == "cancelled"

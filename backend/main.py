@@ -14,6 +14,7 @@ import deployments
 import mock_api
 import runtime
 import stream
+import telemetry
 import web_auth
 from contract import VERSION, paths
 from models import (
@@ -141,7 +142,17 @@ def create_app(token: str | None = None, *, mode=None, data_dir=None, run_worker
             f"Bearer {secret}".encode(),
         )
         cookie_ok = auth_svc.verify_cookie(request.cookies.get(web_auth.COOKIE_NAME))
-        if not is_public and not (bearer_ok or cookie_ok):
+        origin = request.headers.get("origin")
+        if (
+            request.method not in {"GET", "HEAD"}
+            and not bearer_ok
+            and (
+                (origin is not None and origin != auth_svc.origin)
+                or request.headers.get("sec-fetch-site") == "cross-site"
+            )
+        ):
+            response = failure(request, 403, "forbidden")
+        elif not is_public and not (bearer_ok or cookie_ok):
             response = failure(request, 401, "unauthorized")
             response.headers["WWW-Authenticate"] = "Bearer"
         elif (
@@ -201,7 +212,9 @@ def create_app(token: str | None = None, *, mode=None, data_dir=None, run_worker
                     health=info,
                     account=account,
                     task=active_task,
-                    session=active_session,
+                    session=telemetry.enrich(runtime.snapshot(active_session, now()))
+                    if active_session
+                    else None,
                     last_deployment=last_dep,
                 )
 

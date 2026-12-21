@@ -44,6 +44,13 @@ class OwnedEndpoint(BaseModel):
     endpoint: str
     task_id: str
     start_balance_cu: float | None = None
+    last_balance_cu: float | None = None
+    balance_spent_cu: float | None = None
+    rate_spent_cu: float = 0
+    sampled_at: datetime | None = None
+    watchdog_started: bool = False
+    watchdog_extend: bool = False
+    watchdog_retry_at: datetime | None = None
     proxy_url: str | None = None
     release_retry_at: datetime | None = None
     missing_since: datetime | None = None
@@ -110,10 +117,7 @@ def empty_metrics():
 
 
 def finish(store, task, status, error=None):
-    if status == "cancelled":
-        store.sql(
-            "DELETE FROM records WHERE kind='CancelIntent' AND id=:id", id=task.id
-        )
+    store.sql("DELETE FROM records WHERE kind='CancelIntent' AND id=:id", id=task.id)
     task.status = status
     task.error = error
     task.finished_at = now()
@@ -139,6 +143,53 @@ def record_result(store, task, result=None):
     store.save(record)
 
 
+def mark_sync_needed(session, owned):
+    owned.watchdog_started |= session.watchdog == "armed"
+    owned.watchdog_retry_at = None
+    session.watchdog = "failed"
+
+
+def remaining_seconds(session, owned, account, config):
+    if (
+        owned.sampled_at
+        and account.sampled_at
+        and account.sampled_at < owned.sampled_at
+    ):
+        return None
+    balance = account.balance_cu
+    previous = (
+        owned.last_balance_cu
+        if owned.last_balance_cu is not None
+        else owned.start_balance_cu
+    )
+    if owned.balance_spent_cu is None:
+        owned.balance_spent_cu = session.estimated_cu or 0.0
+    if balance is not None:
+        if previous is not None:
+            owned.balance_spent_cu = round(
+                owned.balance_spent_cu + max(0, previous - balance), 6
+            )
+        owned.last_balance_cu = balance
+    sampled = account.sampled_at
+    since = owned.sampled_at or session.started_at
+    if sampled and since and sampled > since:
+        if account.assignment_count == 1 and account.rate.cu_per_hour:
+            owned.rate_spent_cu += (
+                (sampled - since).total_seconds() * account.rate.cu_per_hour / 3600
+            )
+        owned.sampled_at = sampled
+    spent = max(owned.balance_spent_cu, owned.rate_spent_cu)
+    session.estimated_cu = spent
+    budget = billing.available_budget(balance, config)
+    if spent >= config.max_session_cu or budget == 0:
+        return 0
+    if budget is None or account.assignment_count != 1:
+        return None
+    return billing.affordable_seconds(
+        min(config.max_session_cu - spent, budget), account.rate.cu_per_hour
+    )
+
+
 class ColabRuntime:
     def __init__(self, access):
         self.access = access
@@ -157,18 +208,22 @@ class ColabRuntime:
             raise Problem("provider_unavailable", 503)
         return colab_exec.RuntimeExecutor(info[0], info[1])
 
-    def _sync_watchdog(self, session_id, *, extend=False):
+    def _sync_watchdog(self, session_id):
         with self._lease_lock:
             with self.db.transaction() as store:
                 session = store.get(Session, session_id, False)
                 if not session or session.status not in ("unclaimed", "active"):
                     return
+                owned = store.get(OwnedEndpoint, session_id)
                 expires = min(session.stop_at, session.claim_by or session.stop_at)
             try:
                 executor = self._executor(session_id)
-                if session.watchdog == "armed":
+                if owned.watchdog_started or session.watchdog == "armed":
                     ok, _ = colab_exec.renew_watchdog(
-                        executor, session_id, expires.timestamp(), extend=extend
+                        executor,
+                        session_id,
+                        expires.timestamp(),
+                        extend=owned.watchdog_extend,
                     )
                 else:
                     ok, _ = colab_exec.arm_watchdog(
@@ -182,6 +237,20 @@ class ColabRuntime:
             with self.db.transaction(True) as store:
                 current = store.get(Session, session_id, False)
                 if current and current.status in ("unclaimed", "active"):
+                    fresh = store.get(OwnedEndpoint, session_id)
+                    if fresh.task_id != owned.task_id:
+                        return current
+                    fresh.watchdog_started |= ok or session.watchdog == "armed"
+                    if (current.stop_at, current.claim_by) != (
+                        session.stop_at,
+                        session.claim_by,
+                    ):
+                        store.save(fresh)
+                        return current
+                    if ok:
+                        fresh.watchdog_extend = False
+                    fresh.watchdog_retry_at = None if ok else add(now(), 15)
+                    store.save(fresh)
                     current.watchdog = "armed" if ok else "failed"
                     store.transition(current, "session.updated", True)
                     return current
@@ -269,14 +338,13 @@ class ColabRuntime:
                         if status in ("succeeded", "failed", "cancelled"):
                             stage.finished_at = at
                         if status == "failed":
-                            stage.error = "provider_unavailable"
+                            stage.error = "deployment_failed"
                         break
                 store.transition(
                     current,
                     "deployment.updated",
                     False,
-                    f"{stage_name.value}: {status}"
-                    + (f" ({detail})" if detail else ""),
+                    f"{stage_name.value}: {status}",
                 )
             return True
 
@@ -286,8 +354,8 @@ class ColabRuntime:
             ok = colab_exec.run_deployment_stages(executor, config, on_stage)
             if not ok:
                 failed_reason = "deployment_failed"
-        except Exception as exc:  # noqa: BLE001
-            failed_reason = str(exc)[:200] or "deployment_failed"
+        except Exception:  # noqa: BLE001
+            failed_reason = "deployment_failed"
 
         should_release = False
         with self.db.transaction(True) as store:
@@ -297,9 +365,13 @@ class ColabRuntime:
             current.finished_at = now()
             if failed_reason:
                 current.status = "failed"
-                current.error = "provider_unavailable"
+                current.error = "deployment_failed"
                 store.transition(current, "deployment.failed", False, failed_reason)
                 should_release = store.settings().release_on_deploy_failure
+                if should_release:
+                    session = store.get(Session, session_id)
+                    session.status = "releasing"
+                    store.transition(session, "session.stopping", True)
             else:
                 current.status = "succeeded"
                 store.transition(current, "deployment.succeeded", False, "succeeded")
@@ -337,7 +409,9 @@ class ColabRuntime:
     def preflight(self, data):
         with self.db.transaction() as store:
             config = store.settings()
-            busy = bool(store.active(Task))
+            busy = bool(store.active(Task) or store.active(Session))
+            if data.template_id:
+                deployments.validate(store.get(Template, data.template_id))
             retry_at = store.retry_at(data.account_id)
         policy = data.policy or config.policy
         validate(policy)
@@ -366,6 +440,10 @@ class ColabRuntime:
         report = self.preflight(data)
 
         def create(store):
+            if store.active(Task) or store.active(Session):
+                raise Problem("conflict", 409)
+            if data.template_id:
+                deployments.validate(store.get(Template, data.template_id))
             store.check_throttle(data.account_id)
             if not report.allowed:
                 raise Problem(report.blockers[0])
@@ -400,7 +478,7 @@ class ColabRuntime:
 
         def change(store):
             task = store.get(Task, id)
-            if task.status == "reconciling" and action == "cancel":
+            if task.status in ("requesting", "reconciling") and action == "cancel":
                 # Keep the slot until a delayed assignment is accounted for.
                 store.save(CancelIntent(id=task.id))
                 return task
@@ -442,6 +520,8 @@ class ColabRuntime:
             ):
                 return session
             if session.status != "releasing":
+                if dep := deployments.running(store, session.id):
+                    deployments.cancel(store, dep)
                 session.status = "releasing"
                 store.transition(session, "session.stopping", True)
             if owned.release_retry_at and owned.release_retry_at > now():
@@ -471,6 +551,12 @@ class ColabRuntime:
             ):
                 pass
             else:
+                if isinstance(exc, RefreshError) or (
+                    isinstance(exc, client.ColabRequestError)
+                    and exc.response is not None
+                    and exc.response.status_code == 401
+                ):
+                    self.access.alert(owned.account_id, "account.auth_expired", True)
                 if (
                     isinstance(exc, client.ColabRequestError)
                     and exc.response is not None
@@ -500,22 +586,22 @@ class ColabRuntime:
     def manage(self, request, id, action, body=None):
         if not self.access.allow_allocate:
             raise Problem("unsupported", 501)
-        if action == "stop":
-            with self.db.transaction() as store:
-                session = store.get(Session, id, False)
-                owned = store.get(OwnedEndpoint, id, False)
-                if not session or not owned or session.ownership != "pilot":
-                    raise Problem("ownership_unknown", 403)
-                already = session.status == "released"
-            if not already:
-                self.release_owned(id)
-            return self.db.mutate(request, None, lambda s: s.get(Session, id))
+        if action == "extend":
+            self.access.cache = None
+            account, inventory = self.access.read()
 
         def update(store):
             session = store.get(Session, id, False)
             owned = store.get(OwnedEndpoint, id, False)
             if not session or not owned or session.ownership != "pilot":
                 raise Problem("ownership_unknown", 403)
+            if action == "stop":
+                if session.status not in ("releasing", "released"):
+                    if dep := deployments.running(store, id):
+                        deployments.cancel(store, dep)
+                    session.status = "releasing"
+                    store.transition(session, "session.stopping", True)
+                return session
             if session.status not in ("unclaimed", "active"):
                 raise Problem()
             at = now()
@@ -527,14 +613,41 @@ class ColabRuntime:
                 session.status = "active"
                 session.claim_by = None
             elif action == "extend" and session.status == "active":
+                if (
+                    not account
+                    or account.id != owned.account_id
+                    or account.assignment_count != 1
+                    or len(inventory) != 1
+                    or inventory[0].id != id
+                ):
+                    raise Problem("ownership_unknown", 403)
+                seconds = remaining_seconds(session, owned, account, store.settings())
+                if seconds is None:
+                    raise Problem("rate_unknown")
+                if (
+                    (session.stop_at - at).total_seconds() + body.minutes * 60 > seconds
+                    or body.minutes > 525600
+                ):
+                    raise Problem("low_balance")
                 session.stop_at = add(session.stop_at, body.minutes * 60)
+                owned.watchdog_extend = True
             else:
                 raise Problem()
+            mark_sync_needed(session, owned)
+            store.save(owned)
             return store.transition(session, "session.updated", True)
 
         result = self.db.mutate(request, body, update)
-        if isinstance(result, Session) and result.stop_at:
-            return self._sync_watchdog(result.id, extend=action == "extend") or result
+        if isinstance(result, dict):
+            with self.db.transaction() as store:
+                current = store.get(Session, id)
+                if current.task_id != result["task_id"]:
+                    return result
+                result = current
+        if action == "stop" and result.status == "releasing":
+            return self.release_owned(id)
+        if result.watchdog == "failed" and result.stop_at:
+            return self._sync_watchdog(id) or result
         return result
 
     def _reserve(self):
@@ -598,15 +711,41 @@ class ColabRuntime:
         self._save_if_refreshed(vault_id, email, raw, creds)
         return result
 
+    def _reconcile_error(self, task, code):
+        with self.db.transaction(True) as store:
+            current = store.active(Task)
+            if (
+                current
+                and current.id == task.id
+                and current.status == "reconciling"
+                and current.error != code
+            ):
+                current.error = code
+                store.transition(current, "task.updated", True)
+
     async def _reconcile(self, task):
         # Match the original notebook hash, never infer ownership from a GPU name.
         self.access.cache = None
-        account, inventory = await asyncio.to_thread(self.access.read)
+        try:
+            account, inventory = await asyncio.to_thread(self.access.read)
+        except Problem as exc:
+            if exc.code in ("auth_expired", "permission_denied"):
+                self._reconcile_error(task, exc.code)
+            return
         if not account or account.id != task.account_id:
             return
         try:
             lookup = await asyncio.to_thread(self._lookup_attempt, task)
-        except client.ColabRequestError as exc:
+        except (client.ColabRequestError, RefreshError) as exc:
+            if isinstance(exc, RefreshError) or (
+                exc.response is not None and exc.response.status_code == 401
+            ):
+                self.access.alert(task.account_id, "account.auth_expired", True)
+                self._reconcile_error(task, "auth_expired")
+                return
+            if exc.response is not None and exc.response.status_code == 403:
+                self._reconcile_error(task, "permission_denied")
+                return
             if exc.response is not None and exc.response.status_code == 429:
                 with self.db.transaction(True) as store:
                     store.defer(
@@ -643,13 +782,15 @@ class ColabRuntime:
                 current.error = None
                 current.next_attempt_at = None
                 store.transition(current, "task.updated", True)
-            elif inventory or account.assignment_count:
+            elif (inventory or account.assignment_count) and not (
+                cancelling or now() >= current.deadline
+            ):
                 if current.error != "ownership_unknown":
                     current.error = "ownership_unknown"
                     store.transition(current, "task.updated", True)
                 return
             elif (
-                previous_count == 0
+                (previous_count == len(inventory) == account.assignment_count)
                 and record.finished_at
                 and now() >= add(record.finished_at, 60)
                 and lookup.token
@@ -690,6 +831,10 @@ class ColabRuntime:
         try:
             account, inventory = await asyncio.to_thread(self.access.read)
         except Problem:
+            if session.watchdog != "armed" and (
+                not owned.watchdog_retry_at or owned.watchdog_retry_at <= now()
+            ):
+                await asyncio.to_thread(self._sync_watchdog, session.id)
             return
         if not account or account.id != session.account_id:
             return
@@ -698,6 +843,7 @@ class ColabRuntime:
             with self.db.transaction(True) as store:
                 current = store.get(Session, session.id, False)
                 if current and current.status not in ("releasing", "released"):
+                    owned = store.get(OwnedEndpoint, session.id)
                     if owned.missing_since is None:
                         owned.missing_since = at
                         store.save(owned)
@@ -706,6 +852,8 @@ class ColabRuntime:
                         owned.missing_since, 20
                     ) or account.assignment_count != len(inventory):
                         return
+                    if dep := deployments.running(store, current.id):
+                        deployments.cancel(store, dep)
                     current.status = "released"
                     current.ended_at = at
                     current.claim_by = None
@@ -720,6 +868,7 @@ class ColabRuntime:
             current = store.get(Session, session.id, False)
             if not current or current.status in ("releasing", "released"):
                 return
+            owned = store.get(OwnedEndpoint, session.id)
             if owned.missing_since:
                 owned.missing_since = None
                 store.save(owned)
@@ -730,21 +879,25 @@ class ColabRuntime:
                 )
             if remote_item and remote_item.region and not current.region:
                 current.region = remote_item.region
-            if account and account.assignment_count == 1:
-                current.rate = account.rate
-            if (
-                account
-                and account.balance_cu is not None
-                and owned.start_balance_cu is not None
-            ):
-                spent = max(0.0, round(owned.start_balance_cu - account.balance_cu, 4))
-                current.estimated_cu = spent
-                if (
-                    account.balance_cu <= config.reserve_cu
-                    or spent >= config.max_session_cu
-                ):
-                    should_release = True
-            need_watchdog = not should_release and current.watchdog == "unavailable"
+            current.rate = (
+                account.rate if account.assignment_count == 1 else unavailable_rate()
+            )
+            seconds = remaining_seconds(current, owned, account, config)
+            if seconds == 0:
+                should_release = True
+                if dep := deployments.running(store, current.id):
+                    deployments.cancel(store, dep)
+                current.status = "releasing"
+                store.transition(current, "session.stopping", True)
+            elif seconds and seconds < (current.stop_at - at).total_seconds():
+                current.stop_at = add(at, seconds)
+                mark_sync_needed(current, owned)
+            store.save(owned)
+            need_watchdog = (
+                not should_release
+                and current.watchdog != "armed"
+                and (not owned.watchdog_retry_at or owned.watchdog_retry_at <= at)
+            )
             running_dep = deployments.running(store, current.id)
             if running_dep and running_dep.id not in self._deploy_tasks:
                 pending_dep_id = running_dep.id
@@ -824,6 +977,12 @@ class ColabRuntime:
             if current.deadline <= at:
                 finish(store, current, "timed_out", "timeout")
                 return
+            if current.template_id:
+                try:
+                    deployments.validate(store.get(Template, current.template_id))
+                except Problem as exc:
+                    finish(store, current, "failed", exc.code)
+                    return
             choices = current.policy.priority
             current.current_gpu = choices[current.attempts % len(choices)].gpu
             current.attempts += 1
@@ -881,11 +1040,21 @@ class ColabRuntime:
         with self.db.transaction() as store:
             settings = store.settings()
             cooldown = store.retry_at(task.account_id)
+            if store.get(CancelIntent, task.id, False):
+                pending.release_reason = "cancelled"
         cutoff = min(
             task.deadline,
             add(
                 pending.allocated_at,
                 min(90, settings.run_minutes * 60, settings.claim_minutes * 60),
+            ),
+        )
+        # Allow a completed probe to renew the lease without racing the local watchdog.
+        lease_deadline = min(
+            task.deadline,
+            add(
+                pending.allocated_at,
+                min(120, settings.run_minutes * 60, settings.claim_minutes * 60),
             ),
         )
         if not pending.release_reason and pending.gpu != target.gpu:
@@ -909,7 +1078,7 @@ class ColabRuntime:
                         colab_exec.arm_watchdog,
                         executor,
                         sid,
-                        cutoff.timestamp(),
+                        lease_deadline.timestamp(),
                         add(
                             pending.allocated_at, settings.run_minutes * 60
                         ).timestamp(),
@@ -926,7 +1095,9 @@ class ColabRuntime:
         if not pending.release_reason:
             if now() >= task.deadline:
                 pending.release_reason = "timeout"
-            elif now() >= cutoff:
+            elif now() >= lease_deadline or (
+                now() >= cutoff and pending.vram_mib is None
+            ):
                 pending.release_reason = "provider_unavailable"
             elif floor and pending.vram_mib is None:
                 pending.retry_at = min(cutoff, add(now(), 10))
@@ -946,7 +1117,7 @@ class ColabRuntime:
                     )
                 except Exception:  # noqa: BLE001 - do not accept an expiring runtime
                     ok = False
-                if not ok:
+                if not ok or now() >= lease_deadline:
                     pending.release_reason = "provider_unavailable"
             if not pending.release_reason:
                 self._complete_attempt(
@@ -987,13 +1158,18 @@ class ColabRuntime:
                 pending.release_acknowledged = False
                 self._defer_hardware(pending, 30)
                 return
-        except client.ColabRequestError as exc:
+        except (client.ColabRequestError, RefreshError) as exc:
+            if isinstance(exc, RefreshError) or (
+                exc.response is not None and exc.response.status_code == 401
+            ):
+                self.access.alert(task.account_id, "account.auth_expired", True)
+                return
             if exc.response is not None and exc.response.status_code == 429:
                 delay = retry_seconds(exc.response.headers.get("Retry-After")) or 60
                 with self.db.transaction(True) as store:
                     store.defer(task.account_id, delay)
             return
-        except (Problem, OSError, RefreshError, TransportError, ValueError):
+        except (Problem, OSError, TransportError, ValueError):
             return
         reason = pending.release_reason
         if reason == "cancelled":
@@ -1021,8 +1197,18 @@ class ColabRuntime:
             ):
                 return
             at = now()
-            if result.retry_after is not None:
-                store.defer(current.account_id, result.retry_after)
+            if result.error == "rate_limited" or result.retry_after is not None:
+                store.defer(current.account_id, result.retry_after or 60)
+            if store.get(CancelIntent, current.id, False) and result.state not in (
+                "cancelled",
+                "reconciling",
+            ):
+                if pending and result.state == "succeeded":
+                    pending.release_reason = "cancelled"
+                    pending.retry_at = None
+                    store.save(pending)
+                    return
+                result = Result("cancelled", allocation=result.allocation)
             if pending:
                 store.sql(
                     "DELETE FROM records WHERE kind='PendingHardware' AND id=:id",
@@ -1088,9 +1274,16 @@ class ColabRuntime:
                 )
                 store.transition(session, "session.updated", True)
                 if current.template_id:
-                    self._create_deployment(
-                        store, sid, current.template_id, automatic=True
-                    )
+                    try:
+                        with store.conn.begin_nested():
+                            self._create_deployment(
+                                store, sid, current.template_id, automatic=True
+                            )
+                    except Exception:  # noqa: BLE001 - preserve ownership on deployment failure
+                        store.emit("deployment.failed", sid)
+                        if config.release_on_deploy_failure:
+                            session.status = "releasing"
+                            store.transition(session, "session.stopping", True)
             record_result(store, current, result)
 
     async def tick(self):

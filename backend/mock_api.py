@@ -91,21 +91,41 @@ def mount_readonly(api, db):
         with db.transaction() as store:
             return store.get(Task, id)
 
+    @api.get("/sessions/{id}/logs")
     @api.get("/scheduler/tasks/{id}/logs")
     @api.get("/deployments/{id}/logs")
     def record_logs(request: Request, id: str, page: Pagination, period: Window):
         with db.transaction() as store:
-            store.get(
-                Task if "/scheduler/" in request.url.path else Deployment,
-                id,
+            model = (
+                Task
+                if "/scheduler/" in request.url.path
+                else Session
+                if "/sessions/" in request.url.path
+                else Deployment
             )
-            return page(
-                [
-                    log
-                    for log in store.all(Log)
-                    if log.resource_id == id and period(log.at)
-                ]
-            )
+            store.get(model, id)
+            where = """ FROM records WHERE kind='Log' AND json_extract(payload,'$.resource_id')=:id"""
+            params = {"id": id}
+            for op, key, value in [
+                (">=", "start", period.start),
+                ("<", "end", period.end),
+            ]:
+                if value:
+                    where += f" AND julianday(json_extract(payload,'$.at')) {op} julianday(:{key})"
+                    params[key] = value.isoformat()
+            total = store.sql("SELECT count(*)" + where, **params).scalar()
+            rows = store.sql(
+                "SELECT payload"
+                + where
+                + " ORDER BY rowid DESC LIMIT :limit OFFSET :offset",
+                **params,
+                limit=page.limit,
+                offset=page.offset,
+            ).scalars()
+            return {
+                "total": total,
+                "items": [Log.model_validate_json(row) for row in rows],
+            }
 
     @api.get("/history")
     def history(
@@ -221,18 +241,6 @@ def router(db):
     @api.get("/sessions/{id}/metrics")
     def metrics(id: str):
         return session(id).metrics
-
-    @api.get("/sessions/{id}/logs")
-    def session_logs(id: str, page: Pagination, period: Window):
-        with db.transaction() as store:
-            store.get(Session, id)
-            return page(
-                [
-                    log
-                    for log in store.all(Log)
-                    if log.resource_id == id and period(log.at)
-                ]
-            )
 
     @api.post("/sessions/{id}/claim")
     @api.post("/sessions/{id}/stop")

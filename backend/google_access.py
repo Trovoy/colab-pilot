@@ -188,6 +188,7 @@ class GoogleAccess:
             key = request.headers["idempotency-key"]
             if self.flow and self.flow[2].expires_at > now() and self.flow[0] == key:
                 return self.flow[2]
+            self.db.reserve(request, None)
             flow, auth_info = start_flow()
             self.flow = (key, flow, auth_info)
             return auth_info
@@ -200,6 +201,9 @@ class GoogleAccess:
                     raise Problem("invalid_request", 422)
 
                 return self.db.mutate(request, data, reject)
+            cached = self.db.reserve(request, data)
+            if cached is not None:
+                return cached
             _, flow, info = self.flow
             self.flow = None
             if info.expires_at <= now():
@@ -241,7 +245,7 @@ class GoogleAccess:
                 )
 
             self.cache = None
-            return self.db.mutate(request, data, save)
+            return self.db.mutate(request, data, save, finalize=True)
 
     def logout(self, request, id):
         with self.lock:

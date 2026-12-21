@@ -2,7 +2,7 @@
   "get_system_health": {
     "response": {
       "status": "ok",
-      "version": "0.7.0",
+      "version": "0.8.0",
       "provider": "disabled"
     }
   },
@@ -10,7 +10,7 @@
     "response": {
       "health": {
         "status": "ok",
-        "version": "0.7.0",
+        "version": "0.8.0",
         "provider": "disabled"
       },
       "account": null,
@@ -1275,6 +1275,86 @@
     }
   },
   "post_telegram_test": {
+    "response": {
+      "id": "demo",
+      "ok": true
+    }
+  },
+  "get_auth_session": {
+    "response": {
+      "authenticated": false,
+      "method": "bearer",
+      "passkey_registered": false,
+      "passkey_supported": false,
+      "rp_id": null
+    }
+  },
+  "post_auth_session_login": {
+    "response": {
+      "authenticated": false,
+      "method": "bearer",
+      "passkey_registered": false,
+      "passkey_supported": false,
+      "rp_id": null
+    },
+    "request": {
+      "token": "demo"
+    }
+  },
+  "post_auth_session_logout": {
+    "response": {
+      "id": "demo",
+      "ok": true
+    }
+  },
+  "post_auth_passkey_login_options": {
+    "response": {
+      "challenge": "demo"
+    }
+  },
+  "post_auth_passkey_login_verify": {
+    "response": {
+      "authenticated": false,
+      "method": "bearer",
+      "passkey_registered": false,
+      "passkey_supported": false,
+      "rp_id": null
+    },
+    "request": {
+      "credential": {}
+    }
+  },
+  "post_auth_passkey_register_options": {
+    "response": {
+      "challenge": "demo"
+    }
+  },
+  "post_auth_passkey_register_verify": {
+    "response": {
+      "id": "demo",
+      "label": "demo",
+      "created_at": "2026-01-01T00:00:00Z",
+      "last_used_at": null
+    },
+    "request": {
+      "credential": {},
+      "label": "1Password Passkey"
+    }
+  },
+  "get_auth_passkeys": {
+    "response": {
+      "total": 1,
+      "items": [
+        {
+          "id": "demo",
+          "label": "demo",
+          "created_at": "2026-01-01T00:00:00Z",
+          "last_used_at": null
+        }
+      ]
+    }
+  },
+  "delete_auth_passkeys_by_id": {
     "response": {
       "id": "demo",
       "ok": true

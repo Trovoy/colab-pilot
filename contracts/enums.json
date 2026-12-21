@@ -168,6 +168,11 @@
     "mock",
     "colab"
   ],
+  "AuthSessionStatus.method": [
+    "bearer",
+    "cookie",
+    "none"
+  ],
   "analytics.group_by": [
     "gpu",
     "hour",

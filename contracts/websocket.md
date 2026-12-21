@@ -1,4 +1,6 @@
-# Event stream v0.5.0
+# Event stream v0.8.0
+
+With a valid HttpOnly pilot_session cookie, send {"type":"authenticate","use_cookie":true,"after":0} instead of the token frame. The same Origin and cursor rules apply.
 
 Connect to wss://<management-host>/api/v1/ws from the HTTPS management origin. The server checks Origin against its exact allowlist. Within five seconds send one JSON text frame {"type":"authenticate","token":"<management bearer>","after":0}. Never put the token in the URL or protocol list. No further client messages. Protocol ping/pong handles liveness. Close 4401 on authentication failure, 4403 on origin denial, 4400 on malformed input.
 

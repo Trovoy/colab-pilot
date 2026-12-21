@@ -149,6 +149,19 @@ if [[ -d "${ROOT}/secrets" ]]; then
   find "${ROOT}/secrets" -maxdepth 1 -type f -name '*.key' -exec chmod 640 {} +
 fi
 
+if [[ -d "${ROOT}/probes" ]]; then
+  if [[ -L "${ROOT}/probes" ]]; then
+    echo "Refusing a symlinked probe directory" >&2
+    exit 1
+  fi
+  if [[ "$(id -u)" -eq 0 ]]; then
+    chgrp 10001 "${ROOT}/probes"
+  else
+    sudo chgrp 10001 "${ROOT}/probes"
+  fi
+  chmod 2750 "${ROOT}/probes"
+fi
+
 chmod 600 "${ROOT}/.env"
 
 # Determine preflight flags from .env

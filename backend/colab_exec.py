@@ -40,12 +40,10 @@ class RuntimeExecutor:
         try:
             outputs = rt.execute_code(code, allow_stdin=False, timeout=timeout)
         finally:
-            kc = getattr(rt, "_kernel_client", None)
-            if kc is not None:
-                try:
-                    kc.stop()
-                except Exception:  # noqa: BLE001
-                    pass
+            try:
+                rt.stop(shutdown_kernel=True)
+            except Exception:  # noqa: BLE001 - transport may already be closed
+                pass
         lines = []
         ok = True
         for item in outputs or []:
@@ -70,9 +68,12 @@ def arm_watchdog(
     expires_epoch: float,
     hard_stop_epoch: float,
 ) -> tuple[bool, str]:
-    lease = json.dumps({"owner": session_id, "expires": float(expires_epoch)})
+    payload = {"owner": session_id, "expires": float(expires_epoch)}
+    if expires_epoch == hard_stop_epoch:
+        payload["extend_to"] = float(expires_epoch)
+    lease = json.dumps(payload)
     code = f"""
-import os, subprocess, sys, time
+import fcntl, json, os, subprocess, sys, time
 from pathlib import Path
 
 script = Path({WATCHDOG_SCRIPT!r})
@@ -80,22 +81,32 @@ script.write_text({WATCHDOG_SRC!r}, encoding="utf8")
 os.chmod(script, 0o600)
 
 lease = Path({WATCHDOG_LEASE!r})
-tmp = lease.with_suffix(".tmp")
-tmp.write_text({lease!r}, encoding="utf8")
-os.chmod(tmp, 0o600)
-tmp.replace(lease)
+with lease.with_suffix(".lock").open("a") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        running = False
+    except BlockingIOError:
+        running = True
+        previous = json.loads(lease.read_text(encoding="utf8"))
+        if previous["owner"] != {session_id!r} or previous["expires"] <= time.time():
+            raise RuntimeError("Lease expired or owner changed")
+    tmp = lease.with_suffix(".tmp")
+    tmp.write_text({lease!r}, encoding="utf8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(lease)
 
-proc = subprocess.Popen(
-    [sys.executable, str(script), str(lease), {session_id!r}, str({float(hard_stop_epoch)!r})],
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    start_new_session=True,
-)
-time.sleep(0.5)
-if proc.poll() is not None:
-    raise RuntimeError(f"watchdog exited early: {{proc.returncode}}")
-print(f"WATCHDOG_ARMED pid={{proc.pid}}")
+if not running:
+    proc = subprocess.Popen(
+        [sys.executable, str(script), str(lease), {session_id!r}, str({float(hard_stop_epoch)!r})],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    time.sleep(0.5)
+    if proc.poll() is not None:
+        raise RuntimeError(f"watchdog exited early: {{proc.returncode}}")
+print("WATCHDOG_ARMED")
 """
     ok, out = executor.run_python(code, timeout=30.0)
     return ok and "WATCHDOG_ARMED" in out, out
@@ -147,7 +158,12 @@ def probe_vram(executor: RuntimeExecutor, gpu: str) -> int | None:
     if not ok:
         return None
     match = re.fullmatch(r"([^,\n]+),\s*(\d+)\s*MiB", output.strip())
-    if not match or not re.search(rf"\b{re.escape(gpu)}\b", match[1], re.I):
+    pattern = (
+        r"\b(?:G4|RTX PRO 6000 Blackwell)\b"
+        if gpu == "G4"
+        else rf"\b{re.escape(gpu)}\b"
+    )
+    if not match or not re.search(pattern, match[1], re.I):
         return None
     return int(match[2]) or None
 
@@ -202,18 +218,11 @@ def _start_service_code(kind: Kind, argv: list[str], port: int) -> str:
     if kind == Kind.COMFYUI:
         cmd = ["python3", "main.py", *argv[2:]]
     elif kind == Kind.JUPYTER:
-        cmd = [
-            "jupyter",
-            argv[1],
-            "--ServerApp.ip=127.0.0.1",
-            f"--ServerApp.port={port}",
-            "--ServerApp.open_browser=False",
-            "--ServerApp.allow_remote_access=False",
-            "--no-browser",
-            "--allow-root",
-        ]
+        cmd = [*argv, "--allow-root"]
     return f"""
-import subprocess, time
+import socket, subprocess, time
+with socket.socket() as probe:
+    probe.bind(("127.0.0.1",{port}))
 log = open("/tmp/pilot-app.log", "ab")
 proc = subprocess.Popen(
     {cmd!r},
@@ -225,8 +234,7 @@ proc = subprocess.Popen(
 )
 time.sleep(2.0)
 if proc.poll() is not None:
-    tail = open("/tmp/pilot-app.log", "r", errors="replace").read()[-600:]
-    raise RuntimeError(f"service exited ({{proc.returncode}}): {{tail}}")
+    raise RuntimeError(f"service exited ({{proc.returncode}})")
 print(f"SERVICE_STARTED pid={{proc.pid}} port={port}")
 """
 
