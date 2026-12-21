@@ -1,9 +1,10 @@
-# Frontend integration · 0.7.0
+# Frontend integration · 0.8.0
 
 The target API is contracts/openapi.json. Generate types from components.schemas. Match examples/http.json by operationId. All examples are synthetic. contracts/websocket.md defines the event transport. A schema entry does not imply the feature is live. Treat 501 unsupported as disabled and never substitute sample data in production.
 
-## Changes for the frontend in v0.6.0–v0.7.0
+## Changes for the frontend in v0.6.0–v0.8.0
 
+- `v0.8.0`: Documents all 9 operator session cookie and WebAuthn Passkey routes in `contracts/openapi.json` (no `Idempotency-Key` required on auth routes; public routes declare `security: []`). Non-Bearer browser writes must match `PILOT_ORIGIN` (`Origin` / `Sec-Fetch-Site`). Passkeys require user verification (`UV`) and login throttling returns `429` with `Retry-After`. `GET /api/v1/analytics` returns `null` for unknown CU estimates; live `POST /api/v1/sessions/{id}/extend` may return `409` (`rate_unknown` / `low_balance`); read-only external sessions return `200 []` on `GET /api/v1/sessions/{id}/logs`.
 - `v0.7.0`: `GET /api/v1/analytics` adds optional `metric` (`tasks` | `attempts`), `timezone` (any valid IANA timezone, default `UTC`), and `gpu`. The 7×24 heatmap queries `group_by=weekday_hour&metric=attempts&limit=168` using the browser's local IANA timezone.
 - `v0.6.0`: Adds operator session cookie (`HttpOnly; Secure; SameSite=Strict`) and WebAuthn Passkey login/registration endpoints alongside existing Bearer token headers. WebSocket `/api/v1/ws` first-frame auth supports `{"type":"authenticate","use_cookie":true,"after"?:number}` in addition to `token`.
 

@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0"></a>
   <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB.svg" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/React-19-61DAFB.svg" alt="React 19">
-  <img src="https://img.shields.io/badge/Contract-v0.7.0-2563EB.svg" alt="API Contract v0.7.0">
+  <img src="https://img.shields.io/badge/Contract-v0.8.0-2563EB.svg" alt="API Contract v0.8.0">
 </p>
 
 ---
@@ -26,10 +26,10 @@
 
 ## 核心特性
 
-- **多卡顺位自动调度**：支持 `T4 / L4 / G4 / A100 / H100` 单卡或拖拽多卡优先级轮询、单活约束、分配后实际显存核验（如 A100 最低显存阈值筛选）、退避抖动与账号限流冷却（尊重服务端 `Retry-After`）、暂停/恢复/取消、超时与取消状态核对（reconciling）、持久化释放重试与重启恢复。
+- **多卡顺位自动调度**：支持 `T4 / L4 / G4 / A100 / H100` 单卡或拖拽多卡优先级轮询、并发写入单槽保护、分配后实际显存核验（A100 默认 `80000 MiB` 门槛，Telegram `/a100` 同步继承）、退避抖动与账号限流冷却（尊重服务端 `Retry-After` 并在缺失时兜底冷却）、暂停/恢复/取消、超时与取消状态核对（reconciling）、持久化释放重试与重启恢复。
 - **Telegram 私聊远程操控**：严格绑定单个白名单私聊用户 ID，支持查看状态与余额、发起全系 GPU 抢卡（`/t4` `/l4` `/g4` `/h100` `/a100` `/auto`，支持如 `/a100 6h`、`/auto 08:00`）、动态调整排队截止时间（`/wait`）、实时进度卡片、一键接管（Claim）、延长时长、停止实例及 12 项细粒度事件与看门狗异常通知。
-- **多重止损与所有权隔离**：严格区分 Pilot 自有实例（`ownership=pilot`）与外部实例（只读不误停）；支持无人认领自动释放、最长运行时间、余额保护阈值、部署失败释放、持久化释放重试，以及独立 Watchdog 尽力释放与显式延长同步续期。
-- **现代化 Web 管理面板（10 个页面）**：React 19 + TypeScript + Tailwind CSS v4，支持深浅双主题、iOS/移动端 PWA 适配、WebSocket 实时事件同步、全屏登录门禁（Operator Token、HttpOnly 会话 Cookie 与 WebAuthn / 1Password Passkey）。
+- **多重止损、计费保护与所有权隔离**：严格区分 Pilot 自有实例（`ownership=pilot`）与外部实例（只读不误停）；SQLite `SAVEPOINT` 隔离自动部署异常防回滚已付费归属；延长运行（`extend`）采用单调余额差 + 费率积分双口径核算；支持无人认领自动释放、最长运行时间、余额保护阈值、部署失败释放、持久化释放重试，以及带文件锁防重与每 15s 自动重试的 Watchdog 尽力保护。
+- **现代化 Web 管理面板（10 个页面）**：React 19 + TypeScript + Tailwind CSS v4，支持深浅双主题、iOS/移动端 PWA 适配、WebSocket 实时事件同步、全屏登录门禁（Operator Token、HttpOnly 会话 Cookie 与强制 UV / 防重放的 WebAuthn Passkey，含登录限流与非 Bearer 写请求 `Origin`/`Sec-Fetch-Site` 校验）。
 - **7×24 成功率热力图与数据分析**：按单次尝试（成功 vs `capacity_exhausted`）统计各时段各型号 GPU 抢卡成功率，排除网络/限流/授权噪音，自动匹配浏览器 IANA 时区，支持按 GPU 筛选与多色分档显示。
 - **模板化部署计划**：内置 `clean / jupyter / comfyui / llama_cpp` 模板与 JSON Schema 表单、7 阶段部署进度与重部署路径，未信任第三方插件默认锁定为只读草稿。
 - **安全优先的三模式隔离**：默认 `disabled` 模式；`mock` 模式提供完整前后端仿真（零真实计费）；`colab` 模式默认只读，需显式设置 `PILOT_COLAB_ALLOW_ALLOCATE=true` 才开放真实申请。
@@ -204,7 +204,7 @@ npm run build
 ## 已知限制与边界
 
 - **单进程单节点**：SQLite 仅支持单进程、单副本访问，切勿让多个 Worker 同时挂载同一个数据库或使用同一个 Telegram Bot Token 轮询。
-- **GPU 与显存选择**：受上游 Colab API 限制，分配前无法直接指定 A100 显存规格；若配置了最低显存阈值（如 A100 `80000 MiB`），Pilot 会在分配后探测实际显存，不达标时自动释放并重试（探测前已分配实例可能产生少量 CU 消耗；目前自动化校验覆盖 106 项后端测试与 11 项前端测试，收费 A100 真实分配仍需操作者自行实测）。
+- **GPU 与显存选择**：受上游 Colab API 限制，分配前无法直接指定 A100 显存规格；若配置了最低显存阈值（如 A100 `80000 MiB`，Telegram `/a100` 默认继承），Pilot 会在分配后探测实际显存，不达标时自动释放并重试（探测前已分配实例可能产生少量 CU 消耗；目前自动化校验覆盖 118 项后端测试与 11 项前端测试，收费 A100 真实分配仍需操作者自行实测）。
 - **看门狗与释放保护**：看门狗续期、超期释放与释放重试属于尽力保护（依赖运行时内核与远端管理 API），不能替代操作者对账单和在线实例的直接监控。
 - **账单与指标**：CU 消耗与速率为估算/采集值，**不构成精确账单**；探针硬件指标在未配置 opt-in SSH 采集时为不可用。
 - **Telegram 真实模式能力**：真实 `colab` 模式下支持查状态/余额、发起排队、`/wait`、认领、延时、停止与取消；`/deploy` 命令目前仅在 `mock` 模式开放。

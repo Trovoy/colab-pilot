@@ -1,6 +1,6 @@
 # Colab Pilot · Architecture and Design Notes
 
-> **Current status (Contract v0.7.0)**: The backend now implements `disabled`, `mock`, and `colab` modes, importing the pinned `google-colab-cli==0.8.1` Python library directly in-process, with live allocation gated behind `PILOT_COLAB_ALLOW_ALLOCATE=true`. Web authentication supports Bearer tokens, HttpOnly session cookies, and WebAuthn Passkeys. The notes below preserve the original design constraints and verification boundaries.
+> **Current status (Contract v0.8.0)**: The backend now implements `disabled`, `mock`, and `colab` modes, importing the pinned `google-colab-cli==0.8.1` Python library directly in-process, with live allocation gated behind `PILOT_COLAB_ALLOW_ALLOCATE=true`. Web authentication supports Bearer tokens, HttpOnly session cookies, and WebAuthn Passkeys (with required user verification, anti-replay `sign_count`, login rate limiting, and `Origin`/`Sec-Fetch-Site` checks on non-Bearer writes). The notes below preserve the original design constraints and verification boundaries.
 
 ## Evidence and limits
 
