@@ -5,8 +5,10 @@ import hashlib
 import hmac
 import json
 import threading
+from collections import deque
 from datetime import timedelta
 from secrets import compare_digest
+from time import monotonic
 from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -93,6 +95,15 @@ class PasskeyLoginVerify(Model):
     credential: dict[str, Any]
 
 
+class PasskeyList(Model):
+    total: int
+    items: list[PasskeySummary]
+
+
+class PasskeyOptions(BaseModel, extra="allow"):
+    challenge: str
+
+
 class WebAuth:
     def __init__(self, db, secret: str, origin: str | None):
         self.db = db
@@ -102,9 +113,48 @@ class WebAuth:
         self.rp_id = parsed.hostname if parsed and parsed.hostname else None
         self.secure_cookie = bool(self.origin and self.origin.startswith("https://"))
         self._lock = threading.RLock()
-        self._reg_challenge: tuple[bytes, AwareDatetime] | None = None
-        self._auth_challenge: tuple[bytes, AwareDatetime] | None = None
+        self._reg_challenge = {}
+        self._auth_challenge = {}
+        self._attempts = deque()
         self._mem_sessions: dict[str, WebSession] = {}
+
+    def limit_login(self):
+        with self._lock:
+            at = monotonic()
+            while self._attempts and self._attempts[0] <= at - 60:
+                self._attempts.popleft()
+            if len(self._attempts) >= 30:
+                error = Problem("rate_limited", 429)
+                error.retry_after = "60"
+                raise error
+            self._attempts.append(at)
+
+    def _remember(self, cache, challenge):
+        with self._lock:
+            at = now()
+            for key in list(cache):
+                if cache[key] <= at:
+                    del cache[key]
+            if len(cache) >= 64:
+                error = Problem("rate_limited", 429)
+                error.retry_after = "60"
+                raise error
+            cache[challenge] = at + timedelta(seconds=CHALLENGE_TTL)
+
+    def _consume(self, cache, credential):
+        try:
+            raw = credential["response"]["clientDataJSON"]
+            if not isinstance(raw, str) or len(raw) > 16384:
+                return None
+            challenge = json.loads(base64url_to_bytes(raw))["challenge"]
+            if not isinstance(challenge, str):
+                return None
+            key = base64url_to_bytes(challenge)
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return None
+        with self._lock:
+            expiry = cache.pop(key, None)
+            return key if expiry and expiry > now() else None
 
     def _sign(self, sid: str, exp: int) -> str:
         payload = f"{sid}.{exp}".encode("ascii")
@@ -120,7 +170,12 @@ class WebAuth:
         if len(parts) != 3:
             return None
         sid, exp_s, _ = parts
-        if not exp_s.isdecimal():
+        if (
+            not raw.isascii()
+            or len(sid) != 32
+            or len(exp_s) > 12
+            or not exp_s.isdecimal()
+        ):
             return None
         exp = int(exp_s)
         if exp <= int(now().timestamp()):
@@ -150,9 +205,15 @@ class WebAuth:
         sess = WebSession(id=sid, expires_at=expires_at, method=method)
         if self.db:
             with self.db.transaction(True) as store:
+                store.sql(
+                    "DELETE FROM records WHERE kind='WebSession' AND julianday(json_extract(payload,'$.expires_at'))<=julianday('now')"
+                )
                 store.save(sess)
         else:
             with self._lock:
+                self._mem_sessions = {
+                    k: v for k, v in self._mem_sessions.items() if v.expires_at > now()
+                }
                 self._mem_sessions[sid] = sess
         value = self._sign(sid, int(expires_at.timestamp()))
         response.set_cookie(
@@ -210,30 +271,24 @@ class WebAuth:
             exclude_credentials=existing,
             authenticator_selection=AuthenticatorSelectionCriteria(
                 resident_key=ResidentKeyRequirement.PREFERRED,
-                user_verification=UserVerificationRequirement.PREFERRED,
+                user_verification=UserVerificationRequirement.REQUIRED,
             ),
         )
-        with self._lock:
-            self._reg_challenge = (
-                opts.challenge,
-                now() + timedelta(seconds=CHALLENGE_TTL),
-            )
+        self._remember(self._reg_challenge, opts.challenge)
         return json.loads(options_to_json(opts))
 
     def register_verify(self, data: PasskeyRegisterVerify) -> PasskeySummary:
         self._require_rp()
-        with self._lock:
-            pending = self._reg_challenge
-            self._reg_challenge = None
-        if not pending or pending[1] <= now():
+        pending = self._consume(self._reg_challenge, data.credential)
+        if not pending:
             raise Problem("invalid_request", 400)
         try:
             verified = verify_registration_response(
                 credential=data.credential,
-                expected_challenge=pending[0],
+                expected_challenge=pending,
                 expected_origin=self.origin,
                 expected_rp_id=self.rp_id,
-                require_user_verification=False,
+                require_user_verification=True,
             )
         except (InvalidRegistrationResponse, ValueError, KeyError, TypeError):
             raise Problem("invalid_request", 400) from None
@@ -264,23 +319,17 @@ class WebAuth:
         opts = generate_authentication_options(
             rp_id=self.rp_id,
             allow_credentials=allow,
-            user_verification=UserVerificationRequirement.PREFERRED,
+            user_verification=UserVerificationRequirement.REQUIRED,
         )
-        with self._lock:
-            self._auth_challenge = (
-                opts.challenge,
-                now() + timedelta(seconds=CHALLENGE_TTL),
-            )
+        self._remember(self._auth_challenge, opts.challenge)
         return json.loads(options_to_json(opts))
 
     def login_verify(
         self, data: PasskeyLoginVerify, response: Response
     ) -> AuthSessionStatus:
         self._require_rp()
-        with self._lock:
-            pending = self._auth_challenge
-            self._auth_challenge = None
-        if not pending or pending[1] <= now():
+        pending = self._consume(self._auth_challenge, data.credential)
+        if not pending:
             raise Problem("unauthorized", 401)
         cred_id = data.credential.get("id") or data.credential.get("rawId")
         if not isinstance(cred_id, str):
@@ -292,18 +341,25 @@ class WebAuth:
         try:
             verified = verify_authentication_response(
                 credential=data.credential,
-                expected_challenge=pending[0],
+                expected_challenge=pending,
                 expected_origin=self.origin,
                 expected_rp_id=self.rp_id,
                 credential_public_key=base64url_to_bytes(record.public_key_b64),
                 credential_current_sign_count=record.sign_count,
-                require_user_verification=False,
+                require_user_verification=True,
             )
         except (InvalidAuthenticationResponse, ValueError, KeyError, TypeError):
             raise Problem("unauthorized", 401) from None
         record.sign_count = verified.new_sign_count
         record.last_used_at = now()
         with self.db.transaction(True) as store:
+            current = store.get(PasskeyRecord, cred_id, False)
+            if (
+                not current
+                or current.public_key_b64 != record.public_key_b64
+                or (current.sign_count and current.sign_count >= record.sign_count)
+            ):
+                raise Problem("unauthorized", 401)
             store.save(record)
         self.issue_cookie(response, "passkey")
         return AuthSessionStatus(
@@ -349,6 +405,7 @@ def router(auth: WebAuth) -> APIRouter:
 
     @api.post("/auth/session/login")
     def token_login(data: TokenLogin, response: Response) -> AuthSessionStatus:
+        auth.limit_login()
         if not compare_digest(data.token.encode(), auth.secret.encode()):
             raise Problem("unauthorized", 401)
         auth.issue_cookie(response, "token")
@@ -367,10 +424,12 @@ def router(auth: WebAuth) -> APIRouter:
 
     @api.post("/auth/passkey/login/options")
     def passkey_login_options():
+        auth.limit_login()
         return auth.login_options()
 
     @api.post("/auth/passkey/login/verify")
     def passkey_login_verify(data: PasskeyLoginVerify, response: Response):
+        auth.limit_login()
         return auth.login_verify(data, response)
 
     @api.post("/auth/passkey/register/options")

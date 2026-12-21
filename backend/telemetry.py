@@ -26,6 +26,8 @@ def publish(folder, id, metrics):
     try:
         with file:
             file.write(metrics.model_dump_json().encode())
+        if os.name == "posix" and tmp.stat().st_gid == 10001:
+            tmp.chmod(0o640)
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)

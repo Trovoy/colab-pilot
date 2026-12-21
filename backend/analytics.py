@@ -13,7 +13,7 @@ class Totals:
     successes: int = 0
     wait: float = 0
     runtime: float = 0
-    estimated: float = 0
+    estimated: float | None = 0
 
     def bucket(self, key):
         return Bucket(
@@ -83,7 +83,11 @@ def aggregate(store, period, group, metric="tasks", zone="UTC", gpu=None):
             item.wait += (record.finished_at - start).total_seconds()
     at = now()
     for session in store.all(Session):
-        if gpu and session.gpu != gpu:
+        if (
+            not session.started_at
+            or (group == "gpu" and not session.gpu)
+            or (gpu and session.gpu != gpu)
+        ):
             continue
         start = max(session.started_at, period.start or session.started_at).astimezone(
             UTC
@@ -102,7 +106,11 @@ def aggregate(store, period, group, metric="tasks", zone="UTC", gpu=None):
             item = totals[key(start, session.gpu)]
             seconds = (stop - start).total_seconds()
             item.runtime += seconds
-            item.estimated += seconds * session.rate.cu_per_hour / 3600
+            price = session.rate.cu_per_hour
+            if price is None or session.rate.source == "unavailable":
+                item.estimated = None
+            elif item.estimated is not None:
+                item.estimated += seconds * price / 3600
             start = stop
     return [
         totals[k].bucket(k) for k in sorted(totals, reverse=group != "weekday_hour")

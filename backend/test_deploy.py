@@ -1,6 +1,9 @@
 import importlib.util
 import os
+import stat
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from cryptography.fernet import Fernet
@@ -109,6 +112,14 @@ def test_bootstrap_rejects_unsafe_inputs(tmp_path, kwargs):
     assert not (tmp_path / ".env").exists()
 
 
+def expected_bootstrap_errors(tmp_path):
+    if sys.platform.startswith("linux"):
+        return ["container user 10001 cannot read colab.key"]
+    if os.name == "posix":
+        return []
+    return ["world-accessible colab.key"]
+
+
 def test_preflight_inspect_config(tmp_path, monkeypatch):
     monkeypatch.setattr(preflight_mod, "ROOT", tmp_path)
     bootstrap_mod.bootstrap(
@@ -116,8 +127,7 @@ def test_preflight_inspect_config(tmp_path, monkeypatch):
     )
     config = valid_compose(tmp_path)
     errors, port = preflight_mod.inspect_config(config)
-    expected_errors = [] if os.name == "posix" else ["world-accessible colab.key"]
-    assert errors == expected_errors and port == 18765
+    assert errors == expected_bootstrap_errors(tmp_path) and port == 18765
 
     # Public bind is rejected.
     bad_bind = valid_compose(tmp_path)
@@ -165,12 +175,86 @@ def test_bootstrap_with_web_and_preflight(tmp_path, monkeypatch):
         "ports": [{"host_ip": "127.0.0.1", "published": "18766", "target": 8080}],
     }
     errors, port = preflight_mod.inspect_config(config)
-    expected_errors = [] if os.name == "posix" else ["world-accessible colab.key"]
-    assert errors == expected_errors and port == 18765
+    assert errors == expected_bootstrap_errors(tmp_path) and port == 18765
 
     # Public web bind is rejected.
     config["services"]["web"]["ports"][0]["host_ip"] = "0.0.0.0"
     assert (
-        "web binding must be loopback only"
-        in preflight_mod.inspect_config(config)[0]
+        "web binding must be loopback only" in preflight_mod.inspect_config(config)[0]
     )
+
+
+def test_linux_preflight_permissions_for_secrets_and_probes(tmp_path, monkeypatch):
+    monkeypatch.setattr(preflight_mod, "ROOT", tmp_path)
+    monkeypatch.setattr(preflight_mod.sys, "platform", "linux")
+    bootstrap_mod.bootstrap(
+        tmp_path,
+        provider="colab",
+        origin="https://pilot.example.invalid",
+        telemetry=True,
+    )
+
+    def norm(path):
+        return os.path.normcase(os.path.abspath(str(path)))
+
+    secrets_dir = norm(tmp_path / "secrets")
+    key_file = norm(tmp_path / "secrets" / "colab.key")
+    probes_dir = norm(tmp_path / "probes")
+
+    config = valid_compose(tmp_path)
+    config["services"]["backend"]["environment"]["PILOT_PROBE_DIR"] = (
+        "/run/pilot-probes"
+    )
+    config["services"]["backend"]["volumes"].append(
+        {
+            "type": "bind",
+            "source": str(tmp_path / "probes"),
+            "target": "/run/pilot-probes",
+            "read_only": True,
+        }
+    )
+
+    real_stat = Path.stat
+    overrides = {}
+
+    def fake_stat(self, *args, **kwargs):
+        key = norm(self)
+        if key in overrides:
+            return overrides[key]
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+
+    # Stage 1: freshly bootstrapped (uid=1000, gid=1000, 0700/0600) fails Linux backend readability & probe setgid checks.
+    overrides[secrets_dir] = SimpleNamespace(
+        st_mode=stat.S_IFDIR | 0o700, st_uid=1000, st_gid=1000, st_size=4096
+    )
+    overrides[key_file] = SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o600, st_uid=1000, st_gid=1000, st_size=45
+    )
+    overrides[probes_dir] = SimpleNamespace(
+        st_mode=stat.S_IFDIR | 0o750, st_uid=1000, st_gid=1000, st_size=4096
+    )
+    errors, _ = preflight_mod.inspect_config(config)
+    assert "container user 10001 cannot read colab.key" in errors
+    assert "invalid or writable probe mount" in errors
+
+    # Stage 2: gid=10001 on probes WITHOUT setgid (0750) is still rejected.
+    overrides[secrets_dir] = SimpleNamespace(
+        st_mode=stat.S_IFDIR | 0o750, st_uid=1000, st_gid=10001, st_size=4096
+    )
+    overrides[key_file] = SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o640, st_uid=1000, st_gid=10001, st_size=45
+    )
+    overrides[probes_dir] = SimpleNamespace(
+        st_mode=stat.S_IFDIR | 0o750, st_uid=1000, st_gid=10001, st_size=4096
+    )
+    assert preflight_mod.inspect_config(config)[0] == [
+        "invalid or writable probe mount"
+    ]
+
+    # Stage 3: gid=10001 + 0750/0640 on secrets and gid=10001 + 2750 on probes passes cleanly.
+    overrides[probes_dir] = SimpleNamespace(
+        st_mode=stat.S_IFDIR | 0o2750, st_uid=1000, st_gid=10001, st_size=4096
+    )
+    assert preflight_mod.inspect_config(config)[0] == []

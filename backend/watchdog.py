@@ -62,6 +62,7 @@ def monitor(
 
 if __name__ == "__main__":
     import argparse
+    import fcntl
 
     from google.colab import runtime
 
@@ -70,4 +71,6 @@ if __name__ == "__main__":
     parser.add_argument("owner")
     parser.add_argument("hard_stop", type=float)
     args = parser.parse_args()
+    lock = args.path.with_suffix(".lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     monitor(args.path, args.owner, args.hard_stop, runtime.unassign)

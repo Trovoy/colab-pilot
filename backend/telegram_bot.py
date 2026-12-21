@@ -25,6 +25,7 @@ import runtime as rt
 from analytics import resolve_timezone
 from models import (
     Ack,
+    Candidate,
     Extend,
     Gpu,
     Log,
@@ -79,6 +80,14 @@ COLAB_READONLY_COMMANDS = (
 
 GPU_COMMANDS = {gpu.value.lower(): gpu.value for gpu in Gpu}
 SCHEDULE_COMMANDS = set(GPU_COMMANDS) | {"auto"}
+
+
+def select_gpu(policy, action):
+    gpu = GPU_COMMANDS[action]
+    policy.priority = [
+        next((item for item in policy.priority if item.gpu == gpu), Candidate(gpu=gpu))
+    ]
+
 
 BOT_MENU = [
     BotCommand(command="status", description="查看当前任务与实例状态"),
@@ -160,9 +169,7 @@ DEFAULT_TIMEZONE = "Asia/Taipei"
 
 
 def configured_timezone():
-    name = (
-        os.getenv("PILOT_TIMEZONE") or DEFAULT_TIMEZONE
-    ).strip() or DEFAULT_TIMEZONE
+    name = (os.getenv("PILOT_TIMEZONE") or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
     try:
         tz = resolve_timezone(name)
     except ValueError:
@@ -270,7 +277,9 @@ def format_task_progress(
     ):
         next_t = task.next_attempt_at.astimezone(tz).strftime("%H:%M:%S")
         lines.append(f"⏱ <b>下次重试</b>：<code>{next_t}</code>")
-    lines.append(f"🏁 <b>截止时间</b>：<code>{deadline_text(task)}</code>（{tz_label}）")
+    lines.append(
+        f"🏁 <b>截止时间</b>：<code>{deadline_text(task)}</code>（{tz_label}）"
+    )
     rows = []
     if task.status in QUEUE_STATES:
         rows.append(
@@ -283,7 +292,7 @@ def format_task_progress(
                 )
             ]
         )
-    if task.status in QUEUE_STATES or task.status == "reconciling":
+    if task.status in QUEUE_STATES or task.status in ("requesting", "reconciling"):
         rows.append(
             [
                 InlineKeyboardButton(
@@ -434,7 +443,7 @@ def mock_command(store, action, arg, target):
     if action in SCHEDULE_COMMANDS:
         policy = store.settings().policy
         if action != "auto":
-            policy.priority = [{"gpu": GPU_COMMANDS[action]}]
+            select_gpu(policy, action)
         end = None
         if arg:
             seconds, end = wait_value(arg, now())
@@ -647,7 +656,9 @@ class TelegramService:
                 else:
                     sess_line = "无"
                 if task:
-                    task_line += f" · 截止 {deadline_text(task)}（{configured_timezone()[1]}）"
+                    task_line += (
+                        f" · 截止 {deadline_text(task)}（{configured_timezone()[1]}）"
+                    )
                 card = (
                     "📊 <b>Colab Pilot · 实时概览</b>\n\n"
                     f"💰 <b>剩余额度</b>：<code>{account.balance_cu:.2f} CU</code>\n"
@@ -664,7 +675,7 @@ class TelegramService:
                 with self.db.transaction() as store:
                     policy = store.settings().policy
                 if action != "auto":
-                    policy.priority = [{"gpu": GPU_COMMANDS[action]}]
+                    select_gpu(policy, action)
 
                 if seconds:
                     policy.max_wait_seconds = seconds

@@ -149,6 +149,29 @@ if [[ -d "${ROOT}/secrets" ]]; then
   find "${ROOT}/secrets" -maxdepth 1 -type f -name '*.key' -exec chmod 640 {} +
 fi
 
+if [[ "${TELEMETRY}" == "true" && ! -e "${ROOT}/probes" ]]; then
+  mkdir -p "${ROOT}/probes"
+fi
+
+if [[ -d "${ROOT}/probes" ]]; then
+  if [[ -L "${ROOT}/probes" ]]; then
+    echo "Refusing a symlinked probe directory" >&2
+    exit 1
+  fi
+  CURRENT_UID="$(id -u)"
+  if [[ "${CURRENT_UID}" -eq 0 ]]; then
+    chown 0:10001 "${ROOT}/probes"
+    chmod 2750 "${ROOT}/probes"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo chown "${CURRENT_UID}:10001" "${ROOT}/probes"
+    sudo chmod 2750 "${ROOT}/probes"
+  else
+    echo "Error: unable to set group 10001 and mode 2750 on probes/ automatically (not root and no sudo)." >&2
+    echo "Run as root: chown ${CURRENT_UID}:10001 ${ROOT}/probes && chmod 2750 ${ROOT}/probes" >&2
+    exit 1
+  fi
+fi
+
 chmod 600 "${ROOT}/.env"
 
 # Determine preflight flags from .env

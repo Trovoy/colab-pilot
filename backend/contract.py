@@ -4,10 +4,11 @@ from pathlib import Path
 from pydantic import TypeAdapter
 
 import models as m
+import web_auth as w
 from plugin_schemas import catalog
 
 ROOT = Path(__file__).resolve().parents[1] / "contracts"
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 schemas = {}
 paths = {}
@@ -67,7 +68,7 @@ def route(method, path, out, body=None, page=False, filters=None):
     params = []
     if "{id}" in path:
         params.append(param("id", {"type": "string", "minLength": 1}, "path"))
-    if method != "get":
+    if method != "get" and not path.startswith(("auth/session", "auth/passkey")):
         params.append(
             param(
                 "Idempotency-Key",
@@ -231,6 +232,8 @@ def route(method, path, out, body=None, page=False, filters=None):
         "parameters": params,
         "responses": responses,
     }
+    if "/api/v1/" + path in w.PUBLIC_AUTH_PATHS:
+        entry["security"] = []
     examples[op] = {"response": example}
     if body:
         s = ref(body)
@@ -332,6 +335,15 @@ route("put", "settings", m.Settings, m.Settings)
 route("put", "telegram", m.Telegram, m.Toggle)
 route("get", "plugins/schemas", m.PluginSchema, page=True, filters={"kind": m.Kind})
 route("post", "telegram/test", m.Ack)
+route("get", "auth/session", w.AuthSessionStatus)
+route("post", "auth/session/login", w.AuthSessionStatus, w.TokenLogin)
+route("post", "auth/session/logout", m.Ack)
+route("post", "auth/passkey/login/options", w.PasskeyOptions)
+route("post", "auth/passkey/login/verify", w.AuthSessionStatus, w.PasskeyLoginVerify)
+route("post", "auth/passkey/register/options", w.PasskeyOptions)
+route("post", "auth/passkey/register/verify", w.PasskeySummary, w.PasskeyRegisterVerify)
+route("get", "auth/passkeys", w.PasskeyList)
+route("delete", "auth/passkeys/{id}", m.Ack)
 spec = {
     "openapi": "3.1.0",
     "info": {
@@ -339,10 +351,13 @@ spec = {
         "version": VERSION,
         "description": "Target contract. Example values are synthetic. See websocket.md for /api/v1/ws.",
     },
-    "security": [{"Bearer": []}],
+    "security": [{"Bearer": []}, {"SessionCookie": []}],
     "paths": paths,
     "components": {
-        "securitySchemes": {"Bearer": {"type": "http", "scheme": "bearer"}},
+        "securitySchemes": {
+            "SessionCookie": {"type": "apiKey", "in": "cookie", "name": w.COOKIE_NAME},
+            "Bearer": {"type": "http", "scheme": "bearer"},
+        },
         "schemas": schemas,
         "responses": errors,
     },

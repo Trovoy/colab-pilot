@@ -12,6 +12,15 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def readable_by_backend(path, directory=False):
+    if not sys.platform.startswith("linux"):
+        return True
+    info = path.stat()
+    bits = 5 if directory else 4
+    shift = 6 if info.st_uid == 10001 else 3 if info.st_gid == 10001 else 0
+    return (info.st_mode >> shift) & bits == bits
+
+
 def inspect_config(config):
     errors = []
 
@@ -21,7 +30,10 @@ def inspect_config(config):
 
     require(config.get("name") == "colab-pilot", "unexpected project name")
     services = config["services"]
-    require(set(services) <= {"backend", "web"} and "backend" in services, "unexpected services")
+    require(
+        set(services) <= {"backend", "web"} and "backend" in services,
+        "unexpected services",
+    )
     app = services["backend"]
     require(
         app.get("read_only")
@@ -115,7 +127,15 @@ def inspect_config(config):
             and Path(probe["source"]).resolve() == directory.resolve()
             and directory.is_dir()
             and not directory.is_symlink()
-            and not directory.stat().st_mode & 0o022,
+            and not directory.stat().st_mode & 0o022
+            and readable_by_backend(directory, directory=True)
+            and (
+                not sys.platform.startswith("linux")
+                or (
+                    directory.stat().st_gid == 10001
+                    and directory.stat().st_mode & 0o2000
+                )
+            ),
             "invalid or writable probe mount",
         )
     secret_mount = mounts.get("/run/pilot")
@@ -149,6 +169,11 @@ def inspect_config(config):
             "missing or invalid " + name,
         )
         if path.is_file():
+            require(
+                readable_by_backend(path.parent, directory=True)
+                and readable_by_backend(path),
+                "container user 10001 cannot read " + name,
+            )
             require(not path.stat().st_mode & 0o007, "world-accessible " + name)
     return errors, port
 

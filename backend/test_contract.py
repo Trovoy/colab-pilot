@@ -22,7 +22,9 @@ def test_examples():
     for path, methods in c.paths.items():
         assert path.startswith("/api/v1/")
         for method, op in methods.items():
-            if method != "get":
+            if method != "get" and not path.startswith(
+                ("/api/v1/auth/session", "/api/v1/auth/passkey")
+            ):
                 assert any(
                     p["name"] == "Idempotency-Key" and p["required"]
                     for p in op["parameters"]

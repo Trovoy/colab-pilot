@@ -45,10 +45,11 @@ def hardware():
 
 
 def snapshot(session, at):
-    if session and not session.ended_at:
+    if session and session.started_at and not session.ended_at:
         seconds = max(0, (at - session.started_at).total_seconds())
         session.uptime_seconds = int(seconds)
-        session.estimated_cu = seconds * HOURLY / 3600
+        if session.account_id == "mock":
+            session.estimated_cu = seconds * HOURLY / 3600
     return session
 
 

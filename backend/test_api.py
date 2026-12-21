@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 from contract import paths
 from main import create_app
 from test_contract import check
+from web_auth import PUBLIC_AUTH_PATHS
 
 
 def test_fail_closed():
@@ -11,6 +12,8 @@ def test_fail_closed():
         create_app("")
     with TestClient(create_app("a" * 32, mode="disabled")) as client:
         for path in paths:
+            if path in PUBLIC_AUTH_PATHS:
+                continue
             res = client.get(path.replace("{id}", "demo"))
             assert res.status_code == 401
             assert res.json()["request_id"] == res.headers["X-Request-ID"]
@@ -33,7 +36,11 @@ def test_disabled_mode():
                 rid = res.headers["X-Request-ID"]
                 assert rid not in seen
                 seen.add(rid)
-                if res.status_code == 200:
+                if "requestBody" in op and path.startswith(
+                    ("/api/v1/auth/passkey", "/api/v1/auth/session")
+                ):
+                    assert res.status_code == 422
+                elif res.status_code == 200:
                     check(
                         op["responses"]["200"]["content"]["application/json"]["schema"],
                         res.json(),

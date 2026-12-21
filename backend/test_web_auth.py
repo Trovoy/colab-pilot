@@ -63,6 +63,16 @@ def test_httponly_cookie_login_api_ws_and_logout(tmp_path, monkeypatch):
         assert c.get("/api/v1/system/health").status_code == 401
 
 
+def credential(options, identifier):
+    import json
+
+    raw = json.dumps({"challenge": options.json()["challenge"]}).encode()
+    return {
+        "id": identifier,
+        "response": {"clientDataJSON": web_auth.bytes_to_base64url(raw)},
+    }
+
+
 def test_passkey_registration_and_login_flow(tmp_path, monkeypatch):
     origin = "https://pilot.example.invalid"
     monkeypatch.setenv("PILOT_ORIGIN", origin)
@@ -97,7 +107,7 @@ def test_passkey_registration_and_login_flow(tmp_path, monkeypatch):
 
         reg = c.post(
             "/api/v1/auth/passkey/register/verify",
-            json={"credential": {"id": "Y3JlZC0xMjM0"}, "label": "1Password"},
+            json={"credential": credential(opts, "Y3JlZC0xMjM0"), "label": "1Password"},
         )
         assert reg.status_code == 200
         cred_id = reg.json()["id"]
@@ -111,11 +121,12 @@ def test_passkey_registration_and_login_flow(tmp_path, monkeypatch):
 
         login_opts = c.post("/api/v1/auth/passkey/login/options")
         assert login_opts.status_code == 200
+        assert c.post("/api/v1/auth/passkey/login/options").status_code == 200
         assert login_opts.json()["rpId"] == "pilot.example.invalid"
 
         logged = c.post(
             "/api/v1/auth/passkey/login/verify",
-            json={"credential": {"id": cred_id}},
+            json={"credential": credential(login_opts, cred_id)},
         )
         assert logged.status_code == 200
         assert logged.json()["authenticated"] is True
@@ -124,3 +135,42 @@ def test_passkey_registration_and_login_flow(tmp_path, monkeypatch):
         # Delete passkey cleanly.
         assert c.delete(f"/api/v1/auth/passkeys/{cred_id}").status_code == 200
         assert c.get("/api/v1/auth/passkeys").json()["total"] == 0
+
+
+def test_cookie_origin_and_login_limit(tmp_path, monkeypatch):
+    origin = "https://pilot.example.invalid"
+    monkeypatch.setenv("PILOT_ORIGIN", origin)
+    with TestClient(
+        create_app(TOKEN, mode="mock", data_dir=tmp_path, run_worker=False),
+        base_url=origin,
+    ) as c:
+        url = "/api/v1/auth/session/login"
+        assert (
+            c.post(url, json={"token": TOKEN}, headers={"Origin": origin}).status_code
+            == 200
+        )
+        assert (
+            c.post(
+                "/api/v1/auth/session/logout", headers={"Origin": "https://bad.invalid"}
+            ).status_code
+            == 403
+        )
+        assert c.get("/api/v1/system/health").status_code == 200
+        for _ in range(29):
+            assert c.post(url, json={"token": "wrong"}).status_code == 401
+        response = c.post(url, json={"token": "wrong"})
+        assert response.status_code == 429 and response.headers["Retry-After"] == "60"
+
+
+def test_auth_contract_covers_all_routes():
+    from contract import paths
+
+    for route in web_auth.router(None).routes:
+        for method in route.methods:
+            operation = paths[route.path][method.lower()]
+            assert (operation.get("security") == []) == (
+                route.path in web_auth.PUBLIC_AUTH_PATHS
+            )
+            assert not any(
+                p["name"] == "Idempotency-Key" for p in operation["parameters"]
+            )
