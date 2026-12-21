@@ -3,6 +3,7 @@ import json
 from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 
+import pytest
 import requests
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
@@ -11,9 +12,23 @@ from google.oauth2.credentials import Credentials
 import colab_runtime as cr
 import google_access as ga
 from main import create_app
+from models import ErrorCode
+from scheduler import Rejected
 from storage import now
 from test_integrations import authorize
 from test_runtime import TASK, TOKEN, send
+
+
+@pytest.fixture(autouse=True)
+def offline_kernel(monkeypatch):
+    def execute(self, code, **kwargs):
+        if "WATCHDOG_ARMED" in code:
+            return True, "WATCHDOG_ARMED pid=123"
+        if "WATCHDOG_RENEWED" in code:
+            return True, "WATCHDOG_RENEWED"
+        raise AssertionError("Unexpected kernel operation")
+
+    monkeypatch.setattr(cr.colab_exec.RuntimeExecutor, "run_python", execute)
 
 
 def fake_live_google(monkeypatch, *, initial_assignments=None, balance=100.0):
@@ -323,3 +338,382 @@ def test_region_parsing_and_real_deploy_and_watchdog(tmp_path, monkeypatch):
             for s in final["stages"]
         )
         assert any("127.0.0.1" in code for code in executed)
+
+
+def reserve_default_a100(c, monkeypatch):
+    account = authorize(c)
+    send(c, TASK, {"account_id": account})
+    runtime = c.app.state.bot.access.runtime
+
+    async def unavailable(self, gpu):
+        raise Rejected(ErrorCode.CAPACITY_EXHAUSTED)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cr.SingleAttempt, "allocate", unavailable)
+        for expected in ("G4", "H100"):
+            asyncio.run(runtime.tick())
+            with runtime.db.transaction(True) as store:
+                task = store.active(cr.Task)
+                assert task.current_gpu == expected and task.status == "waiting"
+                assert task.next_attempt_at > now()
+                task.next_attempt_at = now()
+                store.save(task, True)
+    return runtime
+
+
+def test_default_a100_measured_after_restart(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    readings = iter(["not ready", "NVIDIA A100-SXM4-80GB, 81920 MiB"])
+
+    def probe(self, code, **kw):
+        if "WATCHDOG_ARMED" in code:
+            return True, "WATCHDOG_ARMED pid=123"
+        if "WATCHDOG_RENEWED" in code:
+            return True, "WATCHDOG_RENEWED"
+        assert "nvidia-smi" in code
+        return True, next(readings)
+
+    monkeypatch.setattr(cr.colab_exec.RuntimeExecutor, "run_python", probe)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = reserve_default_a100(c, monkeypatch)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction(True) as store:
+            pending = store.all(cr.PendingHardware)[0]
+            pending.retry_at = None
+            store.save(pending)
+            assert store.active(cr.Task).status == "requesting"
+        assert not state["unassigned"]
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            assert store.active(cr.Session).gpu == "A100"
+            assert store.all(cr.AttemptRecord)[0].vram_mib == 81920
+            assert not store.all(cr.PendingHardware)
+        assert len(state["assigned"]) == 1
+        assert not state["unassigned"]
+
+
+def test_default_a100_40g_retries_only_after_release(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    monkeypatch.setattr(
+        cr.colab_exec,
+        "probe_vram",
+        lambda *a: 40536,
+    )
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = reserve_default_a100(c, monkeypatch)
+
+        def offline(*args):
+            raise OSError()
+
+        with monkeypatch.context() as m:
+            m.setattr(runtime, "_unassign_remote", offline)
+            asyncio.run(runtime.tick())
+        # A missing inventory entry after an unsuccessful unassign is not an ACK.
+        state["assignments"].clear()
+        with runtime.db.transaction(True) as store:
+            assert store.active(cr.Task).status == "requesting"
+            pending = store.all(cr.PendingHardware)[0]
+            assert not pending.release_acknowledged
+            pending.retry_at = None
+            store.save(pending)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            task = store.active(cr.Task)
+            assert task.status == "waiting" and task.error == "hardware_mismatch"
+            assert task.next_attempt_at > now()
+            assert store.all(cr.AttemptRecord)[0].vram_mib == 40536
+        assert state["unassigned"] == ["m-s-a100-live"]
+        assert len(state["assigned"]) == 1
+
+
+def test_unreadable_vram_expires_without_reallocation(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    monkeypatch.setattr(
+        cr.colab_exec.RuntimeExecutor,
+        "run_python",
+        lambda *a, **kw: (False, "unavailable"),
+    )
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = reserve_default_a100(c, monkeypatch)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction(True) as store:
+            pending = store.all(cr.PendingHardware)[0]
+            pending.retry_at = None
+            pending.allocated_at -= timedelta(seconds=100)
+            store.save(pending)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            assert store.all(cr.Task)[0].error == "provider_unavailable"
+            assert not store.active(cr.Task)
+        assert state["unassigned"] == ["m-s-a100-live"]
+        assert len(state["assigned"]) == 1
+
+
+def test_release_survives_worker_error_and_restart(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction(True) as store:
+            session = store.active(cr.Session)
+            session.claim_by = now() - timedelta(seconds=1)
+            store.save(session, True)
+
+        def offline(*args):
+            raise requests.ConnectionError("simulated")
+
+        async def exercise():
+            worker = asyncio.create_task(runtime.worker())
+            try:
+                for _ in range(100):
+                    await asyncio.sleep(0.01)
+                    with runtime.db.transaction() as store:
+                        if store.active(cr.Session).status == "releasing":
+                            break
+                await asyncio.sleep(0.05)
+                assert not worker.done()
+            finally:
+                worker.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await worker
+
+        monkeypatch.setattr(runtime, "_unassign_remote", offline)
+        asyncio.run(exercise())
+        assert state["unassigned"] == []
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        with runtime.db.transaction(True) as store:
+            assert store.active(cr.Session).status == "releasing"
+            owned = store.get(cr.OwnedEndpoint, session.id)
+            assert owned.release_retry_at > now()
+            owned.release_retry_at = now()
+            store.save(owned)
+        asyncio.run(runtime.tick())
+        assert state["unassigned"] == ["m-s-g4-live"]
+
+
+def test_empty_inventory_then_late_assignment_never_reposts(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    original = cr.LiveSession.request
+    late = []
+
+    def delayed(self, method, url, **kwargs):
+        response = original(self, method, url, **kwargs)
+        if method == "POST" and urlparse(url).path == "/tun/m/assign":
+            late.append(state["assignments"].pop())
+            raise requests.ReadTimeout()
+        return response
+
+    monkeypatch.setattr(cr.LiveSession, "request", delayed)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        for present in [False, True, True]:
+            if present:
+                state["assignments"] = late
+            with runtime.db.transaction(True) as store:
+                task = store.active(cr.Task)
+                assert task.status == "reconciling"
+                task.next_attempt_at = now()
+                store.save(task, True)
+            asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            assert store.active(cr.Task).error == "ownership_unknown"
+            assert not store.active(cr.Session)
+        assert len(state["assigned"]) == 1
+        assert not state["unassigned"]
+
+
+def test_long_cooldown_records_overdue_cleanup(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    leases = []
+
+    def arm(executor, sid, expires, hard):
+        leases.append(expires)
+        return True, "armed"
+
+    monkeypatch.setattr(cr.colab_exec, "arm_watchdog", arm)
+    monkeypatch.setattr(cr.colab_exec, "probe_vram", lambda *args: None)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = reserve_default_a100(c, monkeypatch)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction(True) as store:
+            task = store.active(cr.Task)
+            pending = store.all(cr.PendingHardware)[0]
+            assert leases == [pending.allocated_at.timestamp() + 90]
+            pending.allocated_at -= timedelta(seconds=100)
+            pending.retry_at = None
+            store.save(pending)
+            store.defer(task.account_id, 600)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction(True) as store:
+            pending = store.all(cr.PendingHardware)[0]
+            assert pending.release_reason == "provider_unavailable"
+            assert pending.retry_at == store.retry_at(task.account_id)
+            assert store.active(cr.Task).error == "rate_limited"
+            assert not state["unassigned"]
+            store.sql("DELETE FROM records WHERE kind='Cooldown'")
+            pending.retry_at = None
+            store.save(pending)
+        asyncio.run(runtime.tick())
+        assert state["unassigned"] == ["m-s-a100-live"]
+        assert len(state["assigned"]) == 1
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_same_notebook_recovers_late_assignment(tmp_path, monkeypatch, cancel):
+    state = fake_live_google(monkeypatch)
+    original = cr.LiveSession.request
+    hashes = []
+
+    def delayed(self, method, url, **kwargs):
+        response = original(self, method, url, **kwargs)
+        if urlparse(url).path == "/tun/m/assign":
+            hashes.append(parse_qs(urlparse(url).query)["nbh"][0])
+            if method == "POST":
+                raise requests.ReadTimeout()
+            if state["assignments"]:
+                response._content = json.dumps(state["assignments"][0]).encode()
+        return response
+
+    monkeypatch.setattr(cr.LiveSession, "request", delayed)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction(True) as store:
+            task = store.active(cr.Task)
+            assert task.status == "reconciling"
+            task.next_attempt_at = now()
+            store.save(task, True)
+        if cancel:
+            assert send(c, f"{TASK}/{task.id}/cancel")["status"] == "reconciling"
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            if cancel:
+                assert not store.active(cr.Session)
+                assert store.get(cr.Task, task.id).status == "cancelled"
+                assert not store.all(cr.CancelIntent)
+                assert state["unassigned"] == ["m-s-g4-live"]
+            else:
+                assert store.active(cr.Session).gpu == "G4"
+            assert not store.active(cr.Task)
+        assert len(hashes) == 3 and len(set(hashes)) == 1
+        assert len(state["assigned"]) == 1
+
+
+def test_one_empty_snapshot_keeps_owned_session(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        assignment = state["assignments"].pop()
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            session = store.active(cr.Session)
+            assert store.get(cr.OwnedEndpoint, session.id).missing_since
+        state["assignments"].append(assignment)
+        runtime.access.cache = None
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            assert store.active(cr.Session).id == session.id
+            assert not store.get(cr.OwnedEndpoint, session.id).missing_since
+        assert not state["unassigned"]
+
+
+def test_verified_empty_returns_to_backoff(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+
+    def timeout(*args, **kwargs):
+        raise requests.ReadTimeout()
+
+    monkeypatch.setattr(cr.client.Client, "_post_assignment", timeout)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction(True) as store:
+            task = store.active(cr.Task)
+            task.next_attempt_at = now()
+            store.save(task, True)
+            record = store.all(cr.AttemptRecord)[0]
+            record.finished_at -= timedelta(seconds=61)
+            store.save(record)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            task = store.active(cr.Task)
+            assert task.status == "waiting"
+            assert task.error == "network_error"
+            assert task.next_attempt_at > now()
+        assert not state["assigned"]
+
+
+def test_extend_sends_explicit_cap_and_reports_failure(tmp_path, monkeypatch):
+    fake_live_google(monkeypatch)
+    calls = []
+
+    def renew(executor, owner, expires, *, extend=False):
+        calls.append((owner, expires, extend))
+        return len(calls) == 1, ""
+
+    monkeypatch.setattr(cr.colab_exec, "renew_watchdog", renew)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            session = store.active(cr.Session)
+        url = f"/api/v1/sessions/{session.id}"
+        assert send(c, url + "/claim")["watchdog"] == "armed"
+        assert send(c, url + "/extend", {"minutes": 15})["watchdog"] == "armed"
+        assert calls == [(session.id, session.stop_at.timestamp() + 900, True)]
+        assert send(c, url + "/extend", {"minutes": 5})["watchdog"] == "failed"
+
+
+def test_release_respects_retry_after(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            session = store.active(cr.Session)
+
+        def throttle(*args):
+            response = requests.Response()
+            response.status_code = 429
+            response.headers["Retry-After"] = "600"
+            raise cr.client.ColabRequestError("slow", None, response)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "_unassign_remote", throttle)
+            with pytest.raises(cr.Problem):
+                runtime.release_owned(session.id)
+        with runtime.db.transaction(True) as store:
+            assert store.retry_at(session.account_id) >= now() + timedelta(seconds=590)
+            owned = store.get(cr.OwnedEndpoint, session.id)
+            owned.release_retry_at = now()
+            store.save(owned)
+        asyncio.run(runtime.tick())
+        assert state["unassigned"] == []
+
+
+def test_claim_wins_over_stale_expiry_snapshot(tmp_path, monkeypatch):
+    state = fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        kind, (session, owned) = runtime._reserve()
+        assert kind == "session"
+        send(c, f"/api/v1/sessions/{session.id}/claim")
+        session.claim_by = now() - timedelta(seconds=1)
+        asyncio.run(runtime._poll_session(session, owned))
+        assert not state["unassigned"]
+        with runtime.db.transaction() as store:
+            assert store.active(cr.Session).status == "active"

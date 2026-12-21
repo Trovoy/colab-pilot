@@ -25,6 +25,10 @@ def test_ambiguous():
 
 
 def test_hardware():
+    unknown = run(Allocation("own", Gpu.A100, None), 2)
+    assert unknown.state == TaskState.RECONCILING
+    assert unknown.error == ErrorCode.ALLOCATION_UNCERTAIN
+    assert unknown.allocation.endpoint == "own"
     assert (
         run(Allocation("own", Gpu.A100, 40000), 2).error == ErrorCode.HARDWARE_MISMATCH
     )

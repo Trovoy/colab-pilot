@@ -26,6 +26,7 @@ from analytics import resolve_timezone
 from models import (
     Ack,
     Extend,
+    Gpu,
     Log,
     Notification,
     Schedule,
@@ -43,7 +44,7 @@ COMMANDS = (
     "可用指令：\n"
     "/status - 查看当前状态\n"
     "/balance - 查询 CU 余额与费率\n"
-    "/g4 /h100 /a100 - 申请指定 GPU\n"
+    "/t4 /l4 /g4 /h100 /a100 - 申请指定 GPU\n"
     "/auto - 按默认优先级自动申请\n"
     "/a100 6h · /auto 08:00 · /wait 3h · /wait 21:30（{tz}）\n"
     "/cancel - 取消排队中的申请\n"
@@ -60,7 +61,7 @@ COLAB_LIVE_COMMANDS = (
     "• /balance — 查询 CU 余额与费率\n\n"
     "<b>⚡ GPU 抢卡</b>\n"
     "• /auto — 按默认顺位自动抢卡\n"
-    "• /g4 · /h100 · /a100 — 指定单卡抢占\n"
+    "• /t4 · /l4 · /g4 · /h100 · /a100 — 指定单卡抢占\n"
     "• /a100 6h · /g4 12h · /auto 08:00 — 指定排队时长或截止时刻\n"
     "• /wait 3h — 从原截止时间延长 3 小时\n"
     "• /wait 21:30 — 改到下一次 21:30（{tz}）\n"
@@ -76,12 +77,16 @@ COLAB_READONLY_COMMANDS = (
     "• /balance — 查询 CU 余额与实时费率"
 )
 
+GPU_COMMANDS = {gpu.value.lower(): gpu.value for gpu in Gpu}
+SCHEDULE_COMMANDS = set(GPU_COMMANDS) | {"auto"}
+
 BOT_MENU = [
     BotCommand(command="status", description="查看当前任务与实例状态"),
     BotCommand(command="balance", description="查询 CU 余额与实时消耗速率"),
-    BotCommand(command="g4", description="申请 G4 GPU"),
-    BotCommand(command="h100", description="申请 H100 GPU"),
-    BotCommand(command="a100", description="申请 A100 GPU"),
+    *(
+        BotCommand(command=command, description=f"申请 {gpu} GPU")
+        for command, gpu in GPU_COMMANDS.items()
+    ),
     BotCommand(command="auto", description="按默认优先级自动申请 GPU"),
     BotCommand(
         command="wait", description="修改排队截止时间，例如 /wait 3h 或 /wait 08:00"
@@ -426,10 +431,10 @@ def mock_command(store, action, arg, target):
         )
     if action == "balance":
         return f"{rt.account(store).balance_cu:.3f} CU", None
-    if action in ("g4", "h100", "a100", "auto"):
+    if action in SCHEDULE_COMMANDS:
         policy = store.settings().policy
         if action != "auto":
-            policy.priority = [{"gpu": action.upper()}]
+            policy.priority = [{"gpu": GPU_COMMANDS[action]}]
         end = None
         if arg:
             seconds, end = wait_value(arg, now())
@@ -566,7 +571,7 @@ class TelegramService:
                 action, arg, target = parsed
                 if action in WAIT_ACTIONS:
                     return adjust_wait(store, action, arg, target)
-                if action in ("auto", "a100", "h100", "g4") and arg:
+                if action in SCHEDULE_COMMANDS and arg:
                     try:
                         wait_value(arg, now())
                     except ValueError:
@@ -651,7 +656,7 @@ class TelegramService:
                     f"🖥 <b>运行实例</b>：{sess_line}"
                 )
                 return card, buttons(session, allow_deploy=False)
-            if action in ("g4", "h100", "a100", "auto"):
+            if action in SCHEDULE_COMMANDS:
                 seconds, end = wait_value(arg, now()) if arg else (None, None)
                 account, _ = self.access.read()
                 if not account:
@@ -659,7 +664,7 @@ class TelegramService:
                 with self.db.transaction() as store:
                     policy = store.settings().policy
                 if action != "auto":
-                    policy.priority = [{"gpu": action.upper()}]
+                    policy.priority = [{"gpu": GPU_COMMANDS[action]}]
 
                 if seconds:
                     policy.max_wait_seconds = seconds
@@ -695,6 +700,8 @@ class TelegramService:
                         "%H:%M"
                     )
                     extra = f"\n⏰ 自动停止时间：<code>{stop_t}</code>"
+                    if res.watchdog == "failed":
+                        extra += "\n⚠️ 实例内看门狗未确认更新，可能仍按原时间释放。"
                 icon = "🛑" if action == "stop" else "✅"
                 return (
                     f"{icon} <b>实例状态</b>：{zh_state(res.status)}{extra}",

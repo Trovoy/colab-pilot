@@ -82,7 +82,13 @@ async def attempt(
             retry_after=exc.retry_after,
         )
     floor = max(policy.min_vram_mib, target.min_vram_mib)
-    if allocation.gpu != target.gpu or (allocation.vram_mib or 0) < floor:
+    if allocation.gpu == target.gpu and floor and allocation.vram_mib is None:
+        return Result(
+            TaskState.RECONCILING, ErrorCode.ALLOCATION_UNCERTAIN, allocation=allocation
+        )
+    if allocation.gpu != target.gpu or (
+        allocation.vram_mib is not None and allocation.vram_mib < floor
+    ):
         return Result(
             TaskState.RECONCILING, ErrorCode.HARDWARE_MISMATCH, allocation=allocation
         )

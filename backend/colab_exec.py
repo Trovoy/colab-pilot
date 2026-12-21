@@ -105,13 +105,21 @@ def renew_watchdog(
     executor: RuntimeExecutor,
     session_id: str,
     expires_epoch: float,
+    *,
+    extend: bool = False,
 ) -> tuple[bool, str]:
-    lease = json.dumps({"owner": session_id, "expires": float(expires_epoch)})
+    payload = {"owner": session_id, "expires": float(expires_epoch)}
+    if extend:
+        payload["extend_to"] = float(expires_epoch)
+    lease = json.dumps(payload)
     code = f"""
-import os
+import json, os, time
 from pathlib import Path
 
 lease = Path({WATCHDOG_LEASE!r})
+previous = json.loads(lease.read_text(encoding="utf8"))
+if previous["owner"] != {session_id!r} or previous["expires"] <= time.time():
+    raise RuntimeError("Lease expired or owner changed")
 tmp = lease.with_suffix(".tmp")
 tmp.write_text({lease!r}, encoding="utf8")
 os.chmod(tmp, 0o600)
@@ -132,6 +140,16 @@ out = subprocess.check_output(
 ).strip()
 print(out)
 """
+
+
+def probe_vram(executor: RuntimeExecutor, gpu: str) -> int | None:
+    ok, output = executor.run_python(_hardware_code(), timeout=20.0)
+    if not ok:
+        return None
+    match = re.fullmatch(r"([^,\n]+),\s*(\d+)\s*MiB", output.strip())
+    if not match or not re.search(rf"\b{re.escape(gpu)}\b", match[1], re.I):
+        return None
+    return int(match[2]) or None
 
 
 def _install_code(kind: Kind) -> str | None:

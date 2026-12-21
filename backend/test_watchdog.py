@@ -51,3 +51,30 @@ def test_lost_lease(tmp_path):
         sleep=sleep,
     )
     assert calls == [4]
+
+
+def test_explicit_extension_moves_cap_but_bad_lease_does_not(tmp_path):
+    path = tmp_path / "lease"
+    path.write_text(json.dumps(dict(owner="owned", expires=104)))
+    elapsed = 0
+    calls = []
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        path.write_text(
+            json.dumps(
+                dict(owner="owned", expires=112 if elapsed == 2 else 200, extend_to=112)
+            )
+        )
+
+    monitor(
+        path,
+        "owned",
+        106,
+        lambda: calls.append(elapsed),
+        wall=lambda: 100,
+        clock=lambda: elapsed,
+        sleep=sleep,
+    )
+    assert calls == [12]
