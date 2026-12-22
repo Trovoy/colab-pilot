@@ -934,3 +934,63 @@ def test_nonblockers_logout_race_low_balance_dedup_and_429_floor(tmp_path, monke
             st = auto_schedule.load(store)
             assert st.last_outcome == "skipped_error"
             assert st.next_check_at == clock[0] + timedelta(seconds=60)
+
+
+def test_telegram_daily_initial_tz_tz_cmd_and_error_labels(tmp_path, monkeypatch):
+    monkeypatch.delenv("PILOT_BOT_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("PILOT_BOT_TOKEN", "123:fake")
+    monkeypatch.setenv("PILOT_TELEGRAM_USER_ID", "123")
+    monkeypatch.setenv("PILOT_TIMEZONE", "Asia/Taipei")
+
+    assert telegram_bot.zh_error("network_error") != "network_error"
+    assert telegram_bot.zh_error("quota_exceeded") != "quota_exceeded"
+    assert telegram_bot.zh_error("hardware_mismatch") != "hardware_mismatch"
+
+    with client(subdir(tmp_path, "fresh-tz")) as c:
+        send(c, "/api/v1/telegram", {"enabled": True}, method="PUT")
+        bot = c.app.state.bot
+        # Fresh unconfigured DB: clicking toggle on initializes PILOT_TIMEZONE (not UTC).
+        text, _ = bot.process(message(1, "", callback="daily_toggle:on"))
+        assert "台北时间" in text
+        assert c.get(SCHED).json()["timezone"] == "Asia/Taipei"
+
+        # Subsequent /daily 09:00-23:00 auto preserves Asia/Taipei.
+        text, _ = bot.process(message(2, "/daily 09:00-23:00 auto"))
+        assert "台北时间" in text and "09:00–23:00" in text
+        assert c.get(SCHED).json()["timezone"] == "Asia/Taipei"
+
+        # /daily tz preserves case and keeps enabled/window/policy.
+        text, _ = bot.process(message(3, "/daily tz America/New_York"))
+        assert "America/New_York" in text
+        after = c.get(SCHED).json()
+        assert after["timezone"] == "America/New_York"
+        assert after["enabled"] is True
+        assert after["start_time"] == "09:00" and after["end_time"] == "23:00"
+
+        # Invalid zone rejected without mutating DB.
+        bad, _ = bot.process(message(4, "/daily tz Invalid/Zone"))
+        assert "无效" in bad
+        assert c.get(SCHED).json()["timezone"] == "America/New_York"
+
+        # Empty/overlong tz arg returns usage hint without raising.
+        hint, _ = bot.process(message(5, "/daily tz"))
+        assert "用法" in hint
+        hint2, _ = bot.process(message(6, "/daily tz " + "A" * 65))
+        assert "用法" in hint2
+
+    # Read-only Colab mode refuses /daily tz.
+    key_file = tmp_path / "ro-tz.key"
+    key_file.write_bytes(Fernet.generate_key())
+    monkeypatch.setenv("PILOT_KEY_FILE", str(key_file))
+    monkeypatch.delenv("PILOT_COLAB_ALLOW_ALLOCATE", raising=False)
+    fake_google(monkeypatch)
+    with TestClient(
+        create_app(
+            TOKEN, mode="colab", data_dir=subdir(tmp_path, "ro-tz"), run_worker=False
+        ),
+        headers={"Authorization": "Bearer " + TOKEN},
+    ) as c:
+        send(c, "/api/v1/telegram", {"enabled": True}, method="PUT")
+        refused, _ = c.app.state.bot.process(message(1, "/daily tz Asia/Taipei"))
+        assert "只读" in refused
+        assert c.get(SCHED).json()["timezone"] == "UTC"
