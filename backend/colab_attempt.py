@@ -17,15 +17,26 @@ from models import ErrorCode, Gpu
 from scheduler import Allocation, Rejected
 
 LOGGER = logging.getLogger(__name__)
-_OUTCOME_MAP = {
-    1: ErrorCode.CAPACITY_EXHAUSTED,
-    "1": ErrorCode.CAPACITY_EXHAUSTED,
+_OUTCOME_LABELS = {
+    0: "UNDEFINED_OUTCOME",
+    "0": "UNDEFINED_OUTCOME",
+    "UNDEFINED_OUTCOME": "UNDEFINED_OUTCOME",
+    1: "QUOTA_DENIED_REQUESTED_VARIANTS",
+    "1": "QUOTA_DENIED_REQUESTED_VARIANTS",
+    "QUOTA_DENIED_REQUESTED_VARIANTS": "QUOTA_DENIED_REQUESTED_VARIANTS",
+    2: "QUOTA_EXCEEDED_USAGE_TIME",
+    "2": "QUOTA_EXCEEDED_USAGE_TIME",
+    "QUOTA_EXCEEDED_USAGE_TIME": "QUOTA_EXCEEDED_USAGE_TIME",
+    4: "SUCCESS",
+    "4": "SUCCESS",
+    "SUCCESS": "SUCCESS",
+    5: "DENYLISTED",
+    "5": "DENYLISTED",
+    "DENYLISTED": "DENYLISTED",
+}
+_OUTCOME_ERRORS = {
     "QUOTA_DENIED_REQUESTED_VARIANTS": ErrorCode.CAPACITY_EXHAUSTED,
-    2: ErrorCode.QUOTA_EXCEEDED,
-    "2": ErrorCode.QUOTA_EXCEEDED,
     "QUOTA_EXCEEDED_USAGE_TIME": ErrorCode.QUOTA_EXCEEDED,
-    5: ErrorCode.PERMISSION_DENIED,
-    "5": ErrorCode.PERMISSION_DENIED,
     "DENYLISTED": ErrorCode.PERMISSION_DENIED,
 }
 
@@ -45,27 +56,31 @@ def _parse_json_object(body):
     return parsed if isinstance(parsed, dict) else None
 
 
-def _safe_outcome_label(value):
-    if isinstance(value, bool) or not isinstance(value, (int, str)):
+def _normalize_outcome(value):
+    if value is None:
         return None
-    text = str(value).strip()
-    return text if text and len(text) <= 64 else None
+    if type(value) is int:
+        return _OUTCOME_LABELS.get(value, "UNKNOWN")
+    if isinstance(value, str):
+        return _OUTCOME_LABELS.get(value.strip().upper(), "UNKNOWN")
+    return "UNKNOWN"
 
 
 def classify_outcome(payload):
-    if not isinstance(payload, dict) or payload.get("endpoint"):
+    if not isinstance(payload, dict) or "endpoint" in payload:
         return None
-    outcome = payload.get("outcome")
-    if isinstance(outcome, bool) or outcome is None:
-        return None
-    key = outcome.strip().upper() if isinstance(outcome, str) else outcome
-    code = _OUTCOME_MAP.get(key)
+    label = _normalize_outcome(payload.get("outcome"))
+    code = _OUTCOME_ERRORS.get(label)
     return Rejected(code) if code is not None else None
 
 
 def _validation_payload(exc):
     for err in exc.errors():
-        if len(err.get("loc", ())) == 1 and isinstance(err.get("input"), dict):
+        if (
+            err.get("type") == "missing"
+            and err.get("loc") == ("endpoint",)
+            and isinstance(err.get("input"), dict)
+        ):
             return err["input"]
     return None
 
@@ -158,7 +173,7 @@ class SingleAttempt:
                 "post" if submitted else "get",
                 type(exc).__name__,
                 getattr(getattr(exc, "response", None), "status_code", None),
-                _safe_outcome_label(payload.get("outcome")) if payload else None,
+                _normalize_outcome(payload.get("outcome")) if payload else None,
                 mapped.code.value if isinstance(mapped, Rejected) else "reconciling",
             )
             raise mapped from None
@@ -176,7 +191,7 @@ class SingleAttempt:
                 "post" if submitted else "get",
                 type(exc).__name__,
                 200,
-                _safe_outcome_label(payload.get("outcome")) if payload else None,
+                _normalize_outcome(payload.get("outcome")) if payload else None,
                 action,
             )
             if mapped is not None:

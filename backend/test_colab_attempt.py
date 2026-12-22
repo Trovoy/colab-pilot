@@ -85,7 +85,22 @@ def test_http_200_explicit_outcome_maps_to_rejected(body, expected, caplog):
         {"outcome": 0},
         {"outcome": 4},
         {"outcome": True},
+        {"outcome": 1.0},
+        {"outcome": [1]},
+        {"outcome": {"nested": 1}},
+        {"outcome": "secret-credential-in-outcome"},
+        {"outcome": 1, "endpoint": ""},
         {"outcome": 1, "endpoint": "m-s-already-allocated"},
+        {
+            "accelerator": {"outcome": 1},
+            "endpoint": "m-s-already-allocated",
+            "variant": 1,
+            "runtimeProxyInfo": {
+                "url": "https://example.invalid",
+                "token": "super-secret-proxy-token",
+                "tokenExpiresInSeconds": 60,
+            },
+        },
         {
             "accelerator": "G4",
             "endpoint": "m-s-already-allocated",
@@ -101,6 +116,9 @@ def test_ambiguous_http_200_payload_still_reconciles(body, caplog):
             asyncio.run(attempt.allocate(Gpu.G4))
     assert any("-> reconciling" in rec.message for rec in caplog.records)
     assert all("super-secret-proxy-token" not in rec.message for rec in caplog.records)
+    assert all(
+        "secret-credential-in-outcome" not in rec.message for rec in caplog.records
+    )
 
 
 @pytest.mark.parametrize("status", [502, 503, 504])
@@ -133,10 +151,15 @@ def test_http_503_with_explicit_outcome_maps_cleanly():
     assert exc.value.code == ErrorCode.PERMISSION_DENIED
 
 
-def test_classify_outcome_guards_bool_and_endpoint():
+def test_classify_outcome_guards_types_and_endpoint(caplog):
     assert classify_outcome({"outcome": True}) is None
+    assert classify_outcome({"outcome": 1.0}) is None
+    assert classify_outcome({"outcome": [1]}) is None
+    assert classify_outcome({"outcome": {"nested": 1}}) is None
+    assert classify_outcome({"outcome": 1, "endpoint": ""}) is None
     assert classify_outcome({"outcome": 1, "endpoint": "m-s-1"}) is None
     assert classify_outcome(None) is None
+
     response = requests.Response()
     response.status_code = 503
     exc = client.ColabRequestError(
@@ -144,6 +167,25 @@ def test_classify_outcome_guards_bool_and_endpoint():
     )
     assert isinstance(classify(exc, submitted=True), OSError)
     assert classify(exc, submitted=False).code == ErrorCode.PROVIDER_UNAVAILABLE
+
+    empty_ep = client.ColabRequestError(
+        "boom",
+        request=None,
+        response=response,
+        response_body='{"outcome": 1, "endpoint": ""}',
+    )
+    assert isinstance(classify(empty_ep, submitted=True), OSError)
+
+    attempt = _attempt(
+        _FakeAssignTransport(
+            post_status=503, post_body={"outcome": "secret-credential-in-503"}
+        )
+    )
+    with caplog.at_level(logging.WARNING, logger="colab_attempt"):
+        with pytest.raises(OSError):
+            asyncio.run(attempt.allocate(Gpu.H100))
+    assert any("outcome=UNKNOWN" in rec.message for rec in caplog.records)
+    assert all("secret-credential-in-503" not in rec.message for rec in caplog.records)
 
 
 def test_live_capacity_exhausted_skips_reconciling_and_populates_heatmap(
