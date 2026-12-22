@@ -114,7 +114,7 @@ def classify(exc, submitted):
         return Rejected(ErrorCode.PERMISSION_DENIED)
     if status == 412:
         return Rejected(ErrorCode.QUOTA_EXCEEDED)
-    if status in (400, 409, 503):
+    if status in (400, 409):
         rejected = classify_outcome(
             _parse_json_object(getattr(exc, "response_body", None))
         )

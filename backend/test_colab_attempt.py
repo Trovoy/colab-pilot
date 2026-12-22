@@ -139,13 +139,13 @@ def test_gateway_error_without_outcome_still_reconciles(status, caplog):
     )
 
 
-def test_http_503_with_explicit_outcome_maps_cleanly():
+def test_http_503_with_outcome_still_reconciles_and_400_maps_cleanly():
     attempt = _attempt(
         _FakeAssignTransport(post_status=503, post_body=')]}\'\n{"outcome": 1}')
     )
-    with pytest.raises(Rejected) as exc:
+    with pytest.raises(OSError):
         asyncio.run(attempt.allocate(Gpu.A100))
-    assert exc.value.code == ErrorCode.CAPACITY_EXHAUSTED
+    assert attempt.reconcile_error == ErrorCode.PROVIDER_UNAVAILABLE
 
     denied = _attempt(
         _FakeAssignTransport(post_status=400, post_body=')]}\'\n{"outcome": 5}')
