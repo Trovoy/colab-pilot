@@ -221,3 +221,28 @@ def test_live_capacity_exhausted_skips_reconciling_and_populates_heatmap(
             "/api/v1/analytics?group_by=weekday_hour&metric=attempts&limit=168"
         ).json()
         assert sum(item["requests"] for item in heatmap["items"]) == 1
+
+
+def test_deeply_nested_json_error_body_falls_back_safely():
+    deep_body = "[" * 2000 + "]" * 2000
+    rate_resp = requests.Response()
+    rate_resp.status_code = 429
+    rate_resp.headers["Retry-After"] = "600"
+    rate_exc = client.ColabRequestError(
+        "rate", request=None, response=rate_resp, response_body=deep_body
+    )
+    mapped_429 = classify(rate_exc, submitted=True)
+    assert isinstance(mapped_429, Rejected)
+    assert mapped_429.code == ErrorCode.RATE_LIMITED
+    assert mapped_429.retry_after == 600
+
+    gw_resp = requests.Response()
+    gw_resp.status_code = 503
+    gw_exc = client.ColabRequestError(
+        "gw", request=None, response=gw_resp, response_body=deep_body
+    )
+    assert isinstance(classify(gw_exc, submitted=True), OSError)
+
+    attempt_503 = _attempt(_FakeAssignTransport(post_status=503, post_body=deep_body))
+    with pytest.raises(OSError):
+        asyncio.run(attempt_503.allocate(Gpu.G4))
