@@ -5,6 +5,7 @@ from datetime import timedelta
 from math import ceil
 from uuid import UUID, uuid4, uuid5
 
+import auto_schedule
 import billing
 import deployments
 from models import (
@@ -14,6 +15,7 @@ from models import (
     Hardware,
     Metrics,
     Rate,
+    Schedule,
     Session,
     Task,
     Template,
@@ -114,7 +116,7 @@ def schedule(store, data, *, deadline=None):
     report = preflight(store, data)
     if not report.allowed:
         raise Problem(report.blockers[0])
-    policy = data.policy or store.settings().policy
+    policy = (data.policy or store.settings().policy).model_copy(deep=True)
     at = now()
     if deadline is not None:
         if deadline <= at:
@@ -242,10 +244,12 @@ def reserve(db):
         session = snapshot(store.active(Session), at)
         if session:
             if session.ownership != "pilot" or session.account_id != "mock":
+                auto_schedule.mark_busy_if_pending(store, at)
                 return
             if session.stop_at <= at or (session.claim_by and session.claim_by <= at):
                 release(store, session)
                 return
+            auto_schedule.mark_busy_if_pending(store, at)
             current = deployments.running(store, session.id)
             if current:
                 result = deployments.advance(store, session, current)
@@ -274,9 +278,66 @@ def reserve(db):
                     store.emit("session.stopping", session.id)
             return
         task = store.active(Task)
-        if not task or task.status == "reconciling":
+        if not task:
+            sched = auto_schedule.load(store)
+            window = auto_schedule.pending_window(sched, at)
+            if not window:
+                return
+            try:
+                with store.conn.begin_nested():
+                    created = schedule(
+                        store,
+                        Schedule(
+                            account_id="mock",
+                            policy=sched.policy.model_copy(deep=True)
+                            if sched.policy
+                            else None,
+                            template_id=sched.template_id,
+                        ),
+                        deadline=window.end,
+                    )
+            except Problem as exc:
+                transient = exc.code in auto_schedule.TRANSIENT_ERRORS
+                retry_until = (
+                    store.retry_at("mock") if exc.code == "rate_limited" else None
+                )
+                if retry_until:
+                    retry_until = max(
+                        retry_until, add(at, auto_schedule.TRANSIENT_BACKOFF_SECONDS)
+                    )
+                outcome = (
+                    "skipped_busy"
+                    if exc.code == "conflict"
+                    else "skipped_error"
+                    if transient
+                    else "skipped_blocked"
+                )
+                if exc.code == "low_balance":
+                    store.emit("account.low_balance", "mock")
+                auto_schedule.record_outcome(
+                    store,
+                    window,
+                    outcome,
+                    at=at,
+                    error=exc.code,
+                    retry_at=retry_until,
+                    consume_window=not transient,
+                )
+                return
+            auto_schedule.record_outcome(
+                store,
+                window,
+                "triggered",
+                at=at,
+                task_id=created.id,
+                consume_window=True,
+            )
+            return
+        if task.status == "reconciling":
+            auto_schedule.mark_busy_if_pending(store, at)
             return
         if task.status == "requesting":
+            auto_schedule.mark_busy_if_pending(store, at)
             task.status = "reconciling"
             task.error = "allocation_uncertain"
             record_result(store, task)
@@ -285,6 +346,7 @@ def reserve(db):
         if task.deadline <= at:
             finish(store, task, "timed_out", "timeout")
             return
+        auto_schedule.mark_busy_if_pending(store, at)
         if task.status == "paused" or (
             task.next_attempt_at and task.next_attempt_at > at
         ):

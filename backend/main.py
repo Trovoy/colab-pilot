@@ -10,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
+import auto_schedule
 import deployments
 import mock_api
 import runtime
@@ -18,6 +19,8 @@ import telemetry
 import web_auth
 from contract import VERSION, paths
 from models import (
+    AutoSchedule,
+    AutoScheduleInput,
     Dashboard,
     Error,
     Health,
@@ -244,6 +247,13 @@ def create_app(token: str | None = None, *, mode=None, data_dir=None, run_worker
                 return store.settings()
         return Settings()
 
+    @app.get("/api/v1/scheduler/schedule")
+    def scheduler_schedule() -> AutoSchedule:
+        if db:
+            with db.transaction() as store:
+                return auto_schedule.view(auto_schedule.load(store), now())
+        return AutoSchedule()
+
     @app.get("/api/v1/plugins/schemas")
     def schemas(page: mock_api.Pagination, kind: Kind | None = None):
         return page(
@@ -269,6 +279,17 @@ def create_app(token: str | None = None, *, mode=None, data_dir=None, run_worker
                 return store.save(data)
 
             return db.mutate(request, data, update)
+
+        @app.put("/api/v1/scheduler/schedule")
+        def update_scheduler_schedule(request: Request, data: AutoScheduleInput):
+            allow_enable = not access or access.allow_allocate
+            return db.mutate(
+                request,
+                data,
+                lambda store: auto_schedule.save_input(
+                    store, data, allow_enable=allow_enable
+                ),
+            )
 
     if bot:
 

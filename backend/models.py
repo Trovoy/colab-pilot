@@ -40,7 +40,7 @@ ErrorCode = choices(
 )
 EventType = choices(
     "EventType",
-    "task.started task.updated task.succeeded task.timed_out task.failed deployment.started deployment.updated deployment.cancelled deployment.succeeded deployment.failed account.low_balance account.auth_expired session.updated session.stopping session.disconnected session.released log.created settings.updated template.updated resync_required",
+    "task.started task.updated task.succeeded task.timed_out task.failed deployment.started deployment.updated deployment.cancelled deployment.succeeded deployment.failed account.low_balance account.auth_expired session.updated session.stopping session.disconnected session.released log.created settings.updated auto_schedule.updated template.updated resync_required",
 )
 Id = Annotated[str, Field(min_length=1, max_length=128)]
 Time = AwareDatetime
@@ -138,6 +138,39 @@ class Schedule(Model):
     account_id: Id
     policy: Policy | None = None
     template_id: Id | None = None
+
+
+AutoScheduleOutcome = choices(
+    "AutoScheduleOutcome",
+    "triggered skipped_busy skipped_readonly skipped_no_account skipped_blocked skipped_error",
+)
+
+
+class AutoScheduleInput(Model):
+    enabled: bool = False
+    timezone: Annotated[str, Field(min_length=1, max_length=64)] = "UTC"
+    start_time: Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")] = "02:00"
+    end_time: Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")] = "08:00"
+    weekdays: list[Annotated[int, Field(ge=1, le=7)]] = Field(
+        [1, 2, 3, 4, 5, 6, 7], min_length=1, max_length=7
+    )
+    policy: Policy | None = None
+    template_id: Id | None = None
+
+
+class AutoSchedule(AutoScheduleInput):
+    active_now: bool = False
+    current_window_start: Time | None = None
+    current_window_end: Time | None = None
+    next_window_start: Time | None = None
+    next_window_end: Time | None = None
+    last_window_key: str | None = None
+    last_triggered_at: Time | None = None
+    last_task_id: Id | None = None
+    last_checked_at: Time | None = None
+    last_outcome: AutoScheduleOutcome | None = None
+    last_error: ErrorCode | None = None
+    updated_at: Time | None = None
 
 
 class CandidateCheck(Model):

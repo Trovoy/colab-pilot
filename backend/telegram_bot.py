@@ -20,11 +20,13 @@ from aiogram.types import (
 from aiogram.utils.token import validate_token
 from pydantic import BaseModel, Field, ValidationError
 
+import auto_schedule
 import deployments
 import runtime as rt
 from analytics import resolve_timezone
 from models import (
     Ack,
+    AutoScheduleInput,
     Candidate,
     Extend,
     Gpu,
@@ -47,6 +49,7 @@ COMMANDS = (
     "/balance - 查询 CU 余额与费率\n"
     "/t4 /l4 /g4 /h100 /a100 - 申请指定 GPU\n"
     "/auto - 按默认优先级自动申请\n"
+    "/daily - 查看或设置每日自动开抢时段（如 /daily 02:00-08:00）\n"
     "/a100 6h · /auto 08:00 · /wait 3h · /wait 21:30（{tz}）\n"
     "/cancel - 取消排队中的申请\n"
     "/extend 10 - 延长运行时间（分钟）\n"
@@ -63,6 +66,7 @@ COLAB_LIVE_COMMANDS = (
     "<b>⚡ GPU 抢卡</b>\n"
     "• /auto — 按默认顺位自动抢卡\n"
     "• /t4 · /l4 · /g4 · /h100 · /a100 — 指定单卡抢占\n"
+    "• /daily — 每日定时开抢（如 <code>/daily 02:00-08:00</code>）\n"
     "• /a100 6h · /g4 12h · /auto 08:00 — 指定排队时长或截止时刻\n"
     "• /wait 3h — 从原截止时间延长 3 小时\n"
     "• /wait 21:30 — 改到下一次 21:30（{tz}）\n"
@@ -97,6 +101,10 @@ BOT_MENU = [
         for command, gpu in GPU_COMMANDS.items()
     ),
     BotCommand(command="auto", description="按默认优先级自动申请 GPU"),
+    BotCommand(
+        command="daily",
+        description="查看或设置每日自动开抢时段，例如 /daily 02:00-08:00",
+    ),
     BotCommand(
         command="wait", description="修改排队截止时间，例如 /wait 3h 或 /wait 08:00"
     ),
@@ -166,10 +174,38 @@ ERROR_LABELS = {
 }
 
 DEFAULT_TIMEZONE = "Asia/Taipei"
+WEEKDAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+OUTCOME_LABELS = {
+    "triggered": "已触发自动抢卡",
+    "skipped_busy": "已有任务或实例，本时段跳过",
+    "skipped_readonly": "只读模式跳过",
+    "skipped_no_account": "未绑定 Google 账号",
+    "skipped_blocked": "安全检查未通过",
+    "skipped_error": "临时错误，稍后重试",
+}
+DAILY_USAGE = (
+    "用法：/daily · /daily 02:00-08:00 [auto|t4|l4|g4|h100|a100] · "
+    "/daily on · /daily off"
+)
+
+
+def configured_timezone_name() -> str:
+    name = (os.getenv("PILOT_TIMEZONE") or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
+    try:
+        resolve_timezone(name)
+    except ValueError:
+        return DEFAULT_TIMEZONE
+    return name
 
 
 def configured_timezone():
-    name = (os.getenv("PILOT_TIMEZONE") or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
+    name = configured_timezone_name()
+    tz = resolve_timezone(name)
+    label = "台北时间" if name == "Asia/Taipei" else name
+    return tz, label
+
+
+def _daily_tz(name):
     try:
         tz = resolve_timezone(name)
     except ValueError:
@@ -177,6 +213,185 @@ def configured_timezone():
         tz = resolve_timezone(DEFAULT_TIMEZONE)
     label = "台北时间" if name == "Asia/Taipei" else name
     return tz, label
+
+
+def format_weekdays(weekdays):
+    days = sorted(set(weekdays))
+    if days == [1, 2, 3, 4, 5, 6, 7]:
+        return "每天"
+    if days == [1, 2, 3, 4, 5]:
+        return "工作日"
+    if days == [6, 7]:
+        return "周末"
+    return "、".join(WEEKDAY_NAMES[d - 1] for d in days)
+
+
+def daily_buttons(enabled, *, allow_enable=True):
+    if enabled:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="⏸ 关闭每日自动开抢", callback_data="daily_toggle:off"
+                    )
+                ]
+            ]
+        )
+    if not allow_enable:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="▶️ 开启每日自动开抢", callback_data="daily_toggle:on"
+                )
+            ]
+        ]
+    )
+
+
+def _daily_targets(view):
+    if view.policy and view.policy.priority:
+        return " → ".join(c.gpu.value for c in view.policy.priority)
+    return "默认顺位"
+
+
+def format_daily_card(view, *, allow_enable=True):
+    tz, tz_label = _daily_tz(view.timezone)
+    status = "✅ 已开启" if view.enabled else "⏸ 已关闭"
+    if view.enabled and view.active_now:
+        status += "（当前在时段内）"
+    lines = [
+        "🗓 <b>Colab Pilot · 每日自动开抢</b>",
+        "",
+        f"🔘 <b>开关状态</b>：{status}",
+        f"🕒 <b>时段规则</b>：<code>{html.escape(view.start_time)}–{html.escape(view.end_time)}</code>（{html.escape(tz_label)} · {html.escape(format_weekdays(view.weekdays))}）",
+        f"🎯 <b>目标策略</b>：<code>{html.escape(_daily_targets(view))}</code>",
+    ]
+    if view.enabled and view.current_window_start and view.current_window_end:
+        cur_s = view.current_window_start.astimezone(tz).strftime("%m-%d %H:%M")
+        cur_e = view.current_window_end.astimezone(tz).strftime("%m-%d %H:%M")
+        lines.append(f"⏳ <b>当前时段</b>：<code>{cur_s} – {cur_e}</code>")
+    elif view.enabled and view.next_window_start and view.next_window_end:
+        nxt_s = view.next_window_start.astimezone(tz).strftime("%m-%d %H:%M")
+        nxt_e = view.next_window_end.astimezone(tz).strftime("%m-%d %H:%M")
+        lines.append(f"⏭ <b>下次时段</b>：<code>{nxt_s} – {nxt_e}</code>")
+    if view.last_outcome:
+        outcome = OUTCOME_LABELS.get(view.last_outcome, view.last_outcome)
+        extra = f"（{zh_error(view.last_error)}）" if view.last_error else ""
+        lines.append(f"📝 <b>上次结果</b>：{html.escape(outcome + extra)}")
+    if allow_enable:
+        lines.extend(
+            [
+                "",
+                "用法：<code>/daily 02:00-08:00</code> · <code>/daily 23:00-07:00 g4</code> · <code>/daily off</code> · <code>/daily on</code>",
+            ]
+        )
+    else:
+        lines.extend(["", "当前为只读模式，仅支持查看或关闭。"])
+    return "\n".join(lines), daily_buttons(view.enabled, allow_enable=allow_enable)
+
+
+def format_daily_summary(view):
+    if not view.enabled:
+        return "未开启"
+    tz, tz_label = _daily_tz(view.timezone)
+    base = f"{view.start_time}–{view.end_time}（{tz_label}）"
+    if view.active_now:
+        return base + " · 时段内"
+    if view.next_window_start:
+        nxt = view.next_window_start.astimezone(tz).strftime("%m-%d %H:%M")
+        return f"{base} · 下次 {nxt}"
+    return base
+
+
+def _valid_template_id(store, template_id):
+    if template_id is None:
+        return None
+    tpl = store.get(Template, template_id, False)
+    if not tpl:
+        return None
+    try:
+        deployments.validate(tpl)
+    except Problem:
+        return None
+    return template_id
+
+
+def handle_daily(store, action, arg, target, *, allow_enable=True):
+    at = now()
+    current = auto_schedule.load(store)
+    if action == "daily" and not arg:
+        return format_daily_card(
+            auto_schedule.view(current, at), allow_enable=allow_enable
+        )
+    template_id = _valid_template_id(store, current.template_id)
+    if action == "daily_toggle":
+        if target not in ("on", "off"):
+            return f"⚠️ {html.escape(zh_error('invalid_request'))}", None
+        data = AutoScheduleInput(
+            enabled=target == "on",
+            timezone=current.timezone,
+            start_time=current.start_time,
+            end_time=current.end_time,
+            weekdays=current.weekdays,
+            policy=current.policy.model_copy(deep=True) if current.policy else None,
+            template_id=template_id,
+        )
+    else:
+        low = arg.strip().lower()
+        if low in ("on", "off"):
+            data = AutoScheduleInput(
+                enabled=low == "on",
+                timezone=current.timezone,
+                start_time=current.start_time,
+                end_time=current.end_time,
+                weekdays=current.weekdays,
+                policy=current.policy.model_copy(deep=True) if current.policy else None,
+                template_id=template_id,
+            )
+        else:
+            match = re.fullmatch(
+                r"([0-9]{1,2}):([0-9]{2})\s*[-~～–—]\s*([0-9]{1,2}):([0-9]{2})(?:\s+([a-z0-9]+))?",
+                low,
+            )
+            if not match:
+                return f"⚠️ {html.escape(DAILY_USAGE)}", None
+            sh, sm, eh, em = map(int, match.group(1, 2, 3, 4))
+            mode_arg = match.group(5)
+            if not (
+                0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59
+            ) or (sh, sm) == (eh, em):
+                return f"⚠️ {html.escape(DAILY_USAGE)}", None
+            if mode_arg is None:
+                policy = (
+                    current.policy.model_copy(deep=True) if current.policy else None
+                )
+            elif mode_arg == "auto":
+                policy = None
+            elif mode_arg in GPU_COMMANDS:
+                policy = store.settings().policy.model_copy(deep=True)
+                select_gpu(policy, mode_arg)
+            else:
+                return f"⚠️ {html.escape(DAILY_USAGE)}", None
+            data = AutoScheduleInput(
+                enabled=True,
+                timezone=current.timezone
+                if current.updated_at is not None
+                else configured_timezone_name(),
+                start_time=f"{sh:02d}:{sm:02d}",
+                end_time=f"{eh:02d}:{em:02d}",
+                weekdays=current.weekdays,
+                policy=policy,
+                template_id=template_id,
+            )
+    try:
+        updated = auto_schedule.save_input(
+            store, data, allow_enable=allow_enable, at=at
+        )
+    except Problem as exc:
+        return f"⚠️ {html.escape(zh_error(exc.code))}", None
+    return format_daily_card(updated, allow_enable=allow_enable)
 
 
 def wait_hint():
@@ -400,8 +615,11 @@ def parse(update, user):
                 "wait1",
                 "wait3",
                 "wait_custom",
+                "daily_toggle",
             )
         ):
+            return None
+        if action == "daily_toggle" and target not in ("on", "off"):
             return None
         return action, "", target
     text = (msg.text or "").strip()
@@ -422,6 +640,8 @@ def parse(update, user):
 
 
 def mock_command(store, action, arg, target):
+    if action in ("daily", "daily_toggle"):
+        return handle_daily(store, action, arg, target, allow_enable=True)
     task = store.active(Task)
     if action == "cancel_task":
         if not task or task.id != target:
@@ -434,8 +654,9 @@ def mock_command(store, action, arg, target):
         _, tz_label = configured_timezone()
         return COMMANDS.format(tz=tz_label), buttons(session)
     if action == "status":
+        daily_view = auto_schedule.view(auto_schedule.load(store), now())
         return (
-            f"Task: {task.status if task else '-'} | Session: {session.status if session else '-'}",
+            f"Task: {task.status if task else '-'} | Session: {session.status if session else '-'} | Daily: {html.escape(format_daily_summary(daily_view))}",
             buttons(session),
         )
     if action == "balance":
@@ -593,16 +814,34 @@ class TelegramService:
                 except (Problem, ValidationError) as e:
                     return "[MOCK] " + getattr(e, "code", "invalid_request"), None
         if not self.access.allow_allocate:
-            if parsed[0] in ("help", "start"):
+            action, arg, target = parsed
+            if action in ("daily", "daily_toggle"):
+                if action == "daily" and not arg:
+                    with self.db.transaction() as store:
+                        return format_daily_card(
+                            auto_schedule.view(auto_schedule.load(store), now()),
+                            allow_enable=False,
+                        )
+                if (action == "daily_toggle" and target == "off") or (
+                    action == "daily" and arg.strip().lower() == "off"
+                ):
+                    with self.db.transaction(True) as store:
+                        return handle_daily(
+                            store, action, arg, target, allow_enable=False
+                        )
+                return "[Colab] 当前为只读模式，禁止开启或修改每日自动开抢", None
+            if action in ("help", "start"):
                 return "[Colab] " + COLAB_READONLY_COMMANDS, None
-            if parsed[0] not in ("balance", "status"):
+            if action not in ("balance", "status"):
                 return "[Colab] 当前为只读模式，禁止执行申请或释放操作", None
             try:
                 account, _ = self.access.read()
                 if not account:
                     return "[Colab] 尚未绑定 Google 账号", None
+                with self.db.transaction() as store:
+                    daily_view = auto_schedule.view(auto_schedule.load(store), now())
                 return (
-                    f"[Colab] 余额：{account.balance_cu} CU | 消耗速率：{account.rate.cu_per_hour} CU/h | 运行中实例：{account.assignment_count}",
+                    f"[Colab] 余额：{account.balance_cu} CU | 消耗速率：{account.rate.cu_per_hour} CU/h | 运行中实例：{account.assignment_count} | 每日开抢：{html.escape(format_daily_summary(daily_view))}",
                     None,
                 )
             except Problem as e:
@@ -610,9 +849,13 @@ class TelegramService:
         return self._process_live_colab(*parsed)
 
     def _process_live_colab(self, action, arg, target):
+        if action in ("daily", "daily_toggle"):
+            with self.db.transaction(True) as store:
+                return handle_daily(store, action, arg, target, allow_enable=True)
         with self.db.transaction() as store:
             task = store.active(Task)
             session = store.active(Session)
+            daily_view = auto_schedule.view(auto_schedule.load(store), now())
         if action == "cancel_task":
             if not task or (target and task.id != target):
                 return "[Colab] " + zh_error("conflict"), None
@@ -664,7 +907,8 @@ class TelegramService:
                     f"💰 <b>剩余额度</b>：<code>{account.balance_cu:.2f} CU</code>\n"
                     f"🔥 <b>消耗速率</b>：<code>{rate_val}</code>\n"
                     f"📋 <b>调度任务</b>：{task_line}\n"
-                    f"🖥 <b>运行实例</b>：{sess_line}"
+                    f"🖥 <b>运行实例</b>：{sess_line}\n"
+                    f"🗓 <b>每日开抢</b>：{html.escape(format_daily_summary(daily_view))}"
                 )
                 return card, buttons(session, allow_deploy=False)
             if action in SCHEDULE_COMMANDS:
