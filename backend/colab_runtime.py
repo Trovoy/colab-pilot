@@ -1368,7 +1368,7 @@ class ColabRuntime:
             transient = exc.code in auto_schedule.TRANSIENT_ERRORS
             with self.db.transaction(True) as store:
                 sched = auto_schedule.load(store)
-                if not sched.enabled or sched.last_window_key == window.key:
+                if not sched.enabled or auto_schedule.is_window_consumed(sched, window):
                     return
                 at_err = now()
                 retry_until = None
@@ -1396,7 +1396,7 @@ class ColabRuntime:
             if (
                 not current
                 or current.key != window.key
-                or sched.last_window_key == window.key
+                or auto_schedule.is_window_consumed(sched, current)
             ):
                 return
             if (current.end - at).total_seconds() < auto_schedule.MIN_REMAINING_SECONDS:

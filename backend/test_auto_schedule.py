@@ -994,3 +994,68 @@ def test_telegram_daily_initial_tz_tz_cmd_and_error_labels(tmp_path, monkeypatch
         refused, _ = c.app.state.bot.process(message(1, "/daily tz Asia/Taipei"))
         assert "只读" in refused
         assert c.get(SCHED).json()["timezone"] == "UTC"
+
+
+def test_delayed_overlap_after_tz_switch_and_non_default_env_tz(tmp_path, monkeypatch):
+    monkeypatch.delenv("PILOT_BOT_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("PILOT_BOT_TOKEN", "123:fake")
+    monkeypatch.setenv("PILOT_TELEGRAM_USER_ID", "123")
+    monkeypatch.setenv("PILOT_TIMEZONE", "America/Los_Angeles")
+
+    # Fresh DBs with non-default PILOT_TIMEZONE: /daily on and /daily off both initialize it.
+    with client(subdir(tmp_path, "env-on")) as c:
+        send(c, "/api/v1/telegram", {"enabled": True}, method="PUT")
+        c.app.state.bot.process(message(1, "/daily on"))
+        assert c.get(SCHED).json()["timezone"] == "America/Los_Angeles"
+
+    with client(subdir(tmp_path, "env-off")) as c:
+        send(c, "/api/v1/telegram", {"enabled": True}, method="PUT")
+        c.app.state.bot.process(message(1, "/daily off"))
+        assert c.get(SCHED).json()["timezone"] == "America/Los_Angeles"
+
+    # Delayed overlapping window after /daily tz UTC must not trigger inside consumed interval.
+    clock = make_clock(monkeypatch, datetime(2026, 12, 22, 1, 1, tzinfo=UTC))
+    with client(subdir(tmp_path, "overlap")) as c:
+        send(c, "/api/v1/telegram", {"enabled": True}, method="PUT")
+        send(
+            c,
+            SCHED,
+            {
+                "enabled": True,
+                "timezone": "Asia/Taipei",
+                "start_time": "09:00",
+                "end_time": "23:00",
+                "weekdays": [1, 2, 3, 4, 5, 6, 7],
+            },
+            method="PUT",
+        )
+        tick(c)
+        first = c.get(SCHED).json()
+        assert first["last_outcome"] == "triggered"
+        first_tid = first["last_task_id"]
+        send(c, f"{TASK}/{first_tid}/cancel")
+
+        # Switch to UTC at 04:00 UTC (new 09:00-23:00 UTC window has not started yet).
+        clock[0] = datetime(2026, 12, 22, 4, 0, tzinfo=UTC)
+        upd = message(1, "/daily tz UTC")
+        upd = upd.model_copy(
+            update={"message": upd.message.model_copy(update={"date": clock[0]})}
+        )
+        c.app.state.bot.process(upd)
+        assert c.get(SCHED).json()["timezone"] == "UTC"
+
+        # 09:01 UTC and 15:01 UTC still overlap consumed [01:00Z, 15:00Z): MUST NOT trigger.
+        for ts in (
+            datetime(2026, 12, 22, 9, 1, tzinfo=UTC),
+            datetime(2026, 12, 22, 15, 1, tzinfo=UTC),
+        ):
+            clock[0] = ts
+            tick(c)
+            assert c.get("/api/v1/dashboard").json()["task"] is None
+
+        # Next day 2026-12-23 09:01 UTC does NOT overlap [2026-12-22T01:00Z, 15:00Z): triggers.
+        clock[0] = datetime(2026, 12, 23, 9, 1, tzinfo=UTC)
+        tick(c)
+        nxt = c.get(SCHED).json()
+        assert nxt["last_outcome"] == "triggered"
+        assert nxt["last_task_id"] != first_tid

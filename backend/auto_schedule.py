@@ -158,6 +158,18 @@ def view(state: AutoScheduleState, at: datetime) -> AutoSchedule:
     )
 
 
+def is_window_consumed(state: AutoScheduleState, slot: WindowSlot) -> bool:
+    if not state.last_window_key:
+        return False
+    if state.last_window_key == slot.key:
+        return True
+    if state.last_outcome in ("triggered", "skipped_busy"):
+        bounds = parse_window_key(state.last_window_key)
+        if bounds and slot.start < bounds[1] and bounds[0] < slot.end:
+            return True
+    return False
+
+
 def pending_window(state: AutoScheduleState, at: datetime) -> WindowSlot | None:
     if not state.enabled:
         return None
@@ -165,7 +177,7 @@ def pending_window(state: AutoScheduleState, at: datetime) -> WindowSlot | None:
     if state.next_check_at and state.next_check_at > at_utc:
         return None
     current, _ = evaluate_windows(state, at_utc)
-    if not current or state.last_window_key == current.key:
+    if not current or is_window_consumed(state, current):
         return None
     if (current.end - at_utc).total_seconds() < MIN_REMAINING_SECONDS:
         return None
@@ -222,7 +234,6 @@ def save_input(
     old = load(store)
     template_id = validate_input(store, data, allow_enable=allow_enable, old=old)
     at = at or now()
-    at_utc = at.astimezone(UTC)
     last_window_key = (
         old.last_window_key
         if old.last_outcome in ("triggered", "skipped_busy")
@@ -245,12 +256,6 @@ def save_input(
         next_check_at=None,
         updated_at=at,
     )
-    if old.last_outcome in ("triggered", "skipped_busy") and old.last_window_key:
-        bounds = parse_window_key(old.last_window_key)
-        if bounds and bounds[0] <= at_utc < bounds[1]:
-            new_current, _ = evaluate_windows(updated, at_utc)
-            if new_current is not None:
-                updated.last_window_key = new_current.key
     store.save(updated)
     store.emit("auto_schedule.updated")
     return view(updated, at)
@@ -305,7 +310,7 @@ def mark_busy_if_pending(store, at: datetime) -> bool:
         return False
     at_utc = at.astimezone(UTC)
     current, _ = evaluate_windows(state, at_utc)
-    if not current or state.last_window_key == current.key:
+    if not current or is_window_consumed(state, current):
         return False
     if (current.end - at_utc).total_seconds() < MIN_REMAINING_SECONDS:
         return False
