@@ -38,6 +38,7 @@ class AutoScheduleState(BaseModel):
     policy: Policy | None = None
     template_id: str | None = None
     last_window_key: str | None = None
+    consumed_window_key: str | None = None
     last_triggered_at: datetime | None = None
     last_task_id: str | None = None
     last_checked_at: datetime | None = None
@@ -158,16 +159,24 @@ def view(state: AutoScheduleState, at: datetime) -> AutoSchedule:
     )
 
 
-def is_window_consumed(state: AutoScheduleState, slot: WindowSlot) -> bool:
-    if not state.last_window_key:
-        return False
-    if state.last_window_key == slot.key:
-        return True
+def _consumed_key(state: AutoScheduleState) -> str | None:
+    if state.consumed_window_key:
+        return state.consumed_window_key
     if state.last_outcome in ("triggered", "skipped_busy"):
-        bounds = parse_window_key(state.last_window_key)
-        if bounds and slot.start < bounds[1] and bounds[0] < slot.end:
-            return True
-    return False
+        return state.last_window_key
+    return None
+
+
+def is_window_consumed(state: AutoScheduleState, slot: WindowSlot) -> bool:
+    if state.last_window_key and state.last_window_key == slot.key:
+        return True
+    consumed = _consumed_key(state)
+    if not consumed:
+        return False
+    if consumed == slot.key:
+        return True
+    bounds = parse_window_key(consumed)
+    return bool(bounds and slot.start < bounds[1] and bounds[0] < slot.end)
 
 
 def pending_window(state: AutoScheduleState, at: datetime) -> WindowSlot | None:
@@ -248,6 +257,7 @@ def save_input(
         policy=data.policy.model_copy(deep=True) if data.policy else None,
         template_id=template_id,
         last_window_key=last_window_key,
+        consumed_window_key=_consumed_key(old),
         last_triggered_at=old.last_triggered_at,
         last_task_id=old.last_task_id,
         last_checked_at=old.last_checked_at,
@@ -284,6 +294,8 @@ def record_outcome(
     state.last_error = error
     if consume_window:
         state.last_window_key = window.key
+        if outcome in ("triggered", "skipped_busy"):
+            state.consumed_window_key = window.key
         state.next_check_at = None
     else:
         state.next_check_at = retry_at or (

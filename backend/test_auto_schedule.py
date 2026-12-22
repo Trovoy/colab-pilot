@@ -15,7 +15,7 @@ import runtime
 import storage
 import telegram_bot
 from main import create_app
-from models import AutoSchedule, Policy, Session, Task
+from models import AutoSchedule, AutoScheduleInput, Policy, Session, Task
 from storage import Problem
 from telegram_bot import BOT_MENU
 from test_colab_live import fake_live_google, live_alloc_client
@@ -1059,3 +1059,84 @@ def test_delayed_overlap_after_tz_switch_and_non_default_env_tz(tmp_path, monkey
         nxt = c.get(SCHED).json()
         assert nxt["last_outcome"] == "triggered"
         assert nxt["last_task_id"] != first_tid
+
+
+def test_p1_transient_error_preserves_consumed_window_and_p2_stale_read_error(
+    tmp_path, monkeypatch
+):
+    # P1: [01:00Z, 15:00Z) triggered -> adjacent [15:00Z, 23:00Z) hits skipped_error ->
+    # editing to overlapping [09:00Z, 23:00Z) must NOT re-trigger inside [01:00Z, 15:00Z).
+    clock = make_clock(monkeypatch, datetime(2026, 12, 22, 1, 1, tzinfo=UTC))
+    base = {
+        "enabled": True,
+        "timezone": "UTC",
+        "weekdays": [1, 2, 3, 4, 5, 6, 7],
+    }
+    with client(subdir(tmp_path, "p1")) as c:
+        send(
+            c, SCHED, {**base, "start_time": "01:00", "end_time": "15:00"}, method="PUT"
+        )
+        tick(c)
+        first = c.get(SCHED).json()
+        assert first["last_outcome"] == "triggered"
+        send(c, f"{TASK}/{first['last_task_id']}/cancel")
+
+        clock[0] = datetime(2026, 12, 22, 15, 1, tzinfo=UTC)
+        send(
+            c, SCHED, {**base, "start_time": "15:00", "end_time": "23:00"}, method="PUT"
+        )
+        with c.app.state.db.transaction(True) as store:
+            store.defer("mock", 60)
+        tick(c)
+        assert c.get(SCHED).json()["last_outcome"] == "skipped_error"
+
+        clock[0] = datetime(2026, 12, 22, 15, 2, tzinfo=UTC)
+        send(
+            c, SCHED, {**base, "start_time": "09:00", "end_time": "23:00"}, method="PUT"
+        )
+        tick(c)
+        assert c.get("/api/v1/dashboard").json()["task"] is None
+
+    # P2: stale read error from [09:00Z, 10:00Z) must NOT back off newly saved [08:00Z, 09:02Z).
+    fake_live_google(monkeypatch, balance=100.0)
+    clock[0] = datetime(2026, 12, 22, 9, 1, tzinfo=UTC)
+    with live_alloc_client(subdir(tmp_path, "p2"), monkeypatch) as c:
+        authorize(c)
+        send(
+            c, SCHED, {**base, "start_time": "09:00", "end_time": "10:00"}, method="PUT"
+        )
+        orig_read = c.app.state.bot.access.read
+        calls = 0
+
+        def stale_fail_read():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                with c.app.state.db.transaction(True) as store:
+                    auto_schedule.save_input(
+                        store,
+                        AutoScheduleInput(
+                            enabled=True,
+                            timezone="UTC",
+                            start_time="08:00",
+                            end_time="09:02",
+                            weekdays=[1, 2, 3, 4, 5, 6, 7],
+                        ),
+                        at=clock[0],
+                    )
+                raise Problem("network_error", 503)
+            return orig_read()
+
+        monkeypatch.setattr(c.app.state.bot.access, "read", stale_fail_read)
+        asyncio.run(c.app.state.bot.access.runtime.tick())
+        with c.app.state.db.transaction() as store:
+            st = auto_schedule.load(store)
+            assert st.next_check_at is None
+            assert st.last_outcome is None
+        asyncio.run(c.app.state.bot.access.runtime.tick())
+        assert calls == 2
+        view = c.get(SCHED).json()
+        assert view["last_outcome"] == "triggered"
+        assert c.get(f"{TASK}/{view['last_task_id']}").json()["deadline"] == (
+            "2026-12-22T09:02:00Z"
+        )
