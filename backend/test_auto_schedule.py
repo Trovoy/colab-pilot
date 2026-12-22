@@ -1307,3 +1307,50 @@ def test_pre_upgrade_skipped_error_and_post_upgrade_blocked_recovery(
         )
         tick(c)
         assert c.get(SCHED).json()["last_outcome"] == "triggered"
+
+
+def test_pre_upgrade_blocked_then_error_not_falsely_consumed(tmp_path, monkeypatch):
+    # Pre-upgrade row: [01:00Z, 15:00Z) hit skipped_blocked (never triggered), then next window hit skipped_error.
+    make_clock(monkeypatch, datetime(2026, 12, 22, 15, 2, tzinfo=UTC))
+    with client(subdir(tmp_path, "legacy-blocked-err")) as c:
+        legacy = json.dumps(
+            {
+                "enabled": True,
+                "timezone": "UTC",
+                "start_time": "15:00",
+                "end_time": "23:00",
+                "weekdays": [1, 2, 3, 4, 5, 6, 7],
+                "policy": None,
+                "template_id": None,
+                "last_window_key": "2026-12-22T01:00Z/2026-12-22T15:00Z",
+                "last_triggered_at": None,
+                "last_task_id": None,
+                "last_checked_at": "2026-12-22T15:01:00Z",
+                "last_outcome": "skipped_error",
+                "last_error": "rate_limited",
+                "next_check_at": None,
+                "updated_at": "2026-12-22T15:00:00Z",
+            }
+        )
+        with c.app.state.db.transaction(True) as store:
+            store.sql(
+                "INSERT INTO records(kind,id,slot,payload) VALUES('AutoScheduleState','settings',NULL,:payload)",
+                payload=legacy,
+            )
+        send(
+            c,
+            SCHED,
+            {
+                "enabled": True,
+                "timezone": "UTC",
+                "start_time": "09:00",
+                "end_time": "23:00",
+                "weekdays": [1, 2, 3, 4, 5, 6, 7],
+            },
+            method="PUT",
+        )
+        with c.app.state.db.transaction() as store:
+            assert auto_schedule.load(store).consumed_window_key == ""
+        tick(c)
+        assert c.get(SCHED).json()["last_outcome"] == "triggered"
+        assert c.get("/api/v1/dashboard").json()["task"] is not None

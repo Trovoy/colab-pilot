@@ -162,13 +162,14 @@ def view(state: AutoScheduleState, at: datetime) -> AutoSchedule:
 def _consumed_key(state: AutoScheduleState) -> str | None:
     if state.consumed_window_key is not None:
         return state.consumed_window_key or None
-    if state.last_window_key and state.last_outcome in (
-        "triggered",
-        "skipped_busy",
-        "skipped_error",
-        "skipped_no_account",
-    ):
+    if not state.last_window_key:
+        return None
+    if state.last_outcome in ("triggered", "skipped_busy"):
         return state.last_window_key
+    if state.last_triggered_at is not None:
+        bounds = parse_window_key(state.last_window_key)
+        if bounds and bounds[0] <= state.last_triggered_at.astimezone(UTC) < bounds[1]:
+            return state.last_window_key
     return None
 
 
