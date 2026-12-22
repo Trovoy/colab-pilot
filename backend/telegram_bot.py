@@ -171,6 +171,9 @@ ERROR_LABELS = {
     "unsupported": "当前模式暂不支持该操作",
     "not_found": "未找到目标资源",
     "provider_unavailable": "远端服务暂不可用，请稍后重试",
+    "network_error": "网络超时或请求异常，稍后自动重试",
+    "quota_exceeded": "账号配额已用尽",
+    "hardware_mismatch": "分配到的显卡不满足显存要求",
 }
 
 DEFAULT_TIMEZONE = "Asia/Taipei"
@@ -185,7 +188,7 @@ OUTCOME_LABELS = {
 }
 DAILY_USAGE = (
     "用法：/daily · /daily 02:00-08:00 [auto|t4|l4|g4|h100|a100] · "
-    "/daily on · /daily off"
+    "/daily tz Asia/Taipei · /daily on · /daily off"
 )
 
 
@@ -284,7 +287,7 @@ def format_daily_card(view, *, allow_enable=True):
         lines.extend(
             [
                 "",
-                "用法：<code>/daily 02:00-08:00</code> · <code>/daily 23:00-07:00 g4</code> · <code>/daily off</code> · <code>/daily on</code>",
+                "用法：<code>/daily 02:00-08:00</code> · <code>/daily 23:00-07:00 g4</code> · <code>/daily tz Asia/Taipei</code> · <code>/daily off</code> · <code>/daily on</code>",
             ]
         )
     else:
@@ -326,12 +329,17 @@ def handle_daily(store, action, arg, target, *, allow_enable=True):
             auto_schedule.view(current, at), allow_enable=allow_enable
         )
     template_id = _valid_template_id(store, current.template_id)
+    tz_name = (
+        current.timezone
+        if current.updated_at is not None
+        else configured_timezone_name()
+    )
     if action == "daily_toggle":
         if target not in ("on", "off"):
             return f"⚠️ {html.escape(zh_error('invalid_request'))}", None
         data = AutoScheduleInput(
             enabled=target == "on",
-            timezone=current.timezone,
+            timezone=tz_name,
             start_time=current.start_time,
             end_time=current.end_time,
             weekdays=current.weekdays,
@@ -339,11 +347,25 @@ def handle_daily(store, action, arg, target, *, allow_enable=True):
             template_id=template_id,
         )
     else:
+        raw_parts = arg.strip().split(None, 1)
         low = arg.strip().lower()
-        if low in ("on", "off"):
+        if len(raw_parts) == 2 and raw_parts[0].lower() == "tz":
+            tz_arg = raw_parts[1].strip()
+            if not (1 <= len(tz_arg) <= 64):
+                return f"⚠️ {html.escape(DAILY_USAGE)}", None
+            data = AutoScheduleInput(
+                enabled=current.enabled,
+                timezone=tz_arg,
+                start_time=current.start_time,
+                end_time=current.end_time,
+                weekdays=current.weekdays,
+                policy=current.policy.model_copy(deep=True) if current.policy else None,
+                template_id=template_id,
+            )
+        elif low in ("on", "off"):
             data = AutoScheduleInput(
                 enabled=low == "on",
-                timezone=current.timezone,
+                timezone=tz_name,
                 start_time=current.start_time,
                 end_time=current.end_time,
                 weekdays=current.weekdays,
@@ -376,9 +398,7 @@ def handle_daily(store, action, arg, target, *, allow_enable=True):
                 return f"⚠️ {html.escape(DAILY_USAGE)}", None
             data = AutoScheduleInput(
                 enabled=True,
-                timezone=current.timezone
-                if current.updated_at is not None
-                else configured_timezone_name(),
+                timezone=tz_name,
                 start_time=f"{sh:02d}:{sm:02d}",
                 end_time=f"{eh:02d}:{em:02d}",
                 weekdays=current.weekdays,

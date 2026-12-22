@@ -1367,10 +1367,17 @@ class ColabRuntime:
         except Problem as exc:
             transient = exc.code in auto_schedule.TRANSIENT_ERRORS
             with self.db.transaction(True) as store:
-                sched = auto_schedule.load(store)
-                if not sched.enabled or sched.last_window_key == window.key:
-                    return
                 at_err = now()
+                sched = auto_schedule.load(store)
+                if not sched.enabled:
+                    return
+                current, _ = auto_schedule.evaluate_windows(sched, at_err)
+                if (
+                    not current
+                    or current.key != window.key
+                    or auto_schedule.is_window_consumed(sched, current)
+                ):
+                    return
                 retry_until = None
                 if exc.code == "rate_limited":
                     stored = store.retry_at(vault_id)
@@ -1396,7 +1403,7 @@ class ColabRuntime:
             if (
                 not current
                 or current.key != window.key
-                or sched.last_window_key == window.key
+                or auto_schedule.is_window_consumed(sched, current)
             ):
                 return
             if (current.end - at).total_seconds() < auto_schedule.MIN_REMAINING_SECONDS:
