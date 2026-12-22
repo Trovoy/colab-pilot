@@ -1142,6 +1142,20 @@ class TelegramService:
         sent = await bot.send_message(
             self.user, result[0], reply_markup=markup, parse_mode="HTML"
         )
+        if (
+            not temporary
+            and not update.callback_query
+            and update.message
+            and isinstance(result[1], InlineKeyboardMarkup)
+        ):
+            parsed = parse(update, self.user)
+            if parsed and parsed[0] in ("start", "help"):
+                await bot.send_message(
+                    self.user,
+                    "⌨️ 底部快捷键盘已就绪",
+                    reply_markup=self.reply_keyboard(),
+                    parse_mode="HTML",
+                )
         if temporary:
             msg = update.message
             ids = [msg.message_id, sent.message_id]

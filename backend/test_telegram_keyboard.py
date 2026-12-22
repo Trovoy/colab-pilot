@@ -129,3 +129,33 @@ def test_live_colab_mode_quick_buttons_schedule_and_cancel(tmp_path, monkeypatch
         assert "已提交抢卡任务" in created_text
         cancelled_text, _ = service.process(message(2, "🛑 取消排队"))
         assert "已取消" in cancelled_text
+
+
+def test_start_and_help_still_enable_keyboard_when_session_is_active(
+    tmp_path, monkeypatch
+):
+    fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        authorize(c)
+        service = _enable(c)
+        runtime = c.app.state.bot.access.runtime
+        service.process(message(1, "🎯 抢 G4"))
+        asyncio.run(runtime.tick())
+
+        api = SimpleNamespace(
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=20)),
+            answer_callback_query=AsyncMock(),
+            delete_messages=AsyncMock(),
+        )
+        pending = set()
+        upd_start = message(2, "/start")
+        result = service.process(upd_start)
+        assert isinstance(result[1], InlineKeyboardMarkup)
+        asyncio.run(service.respond(api, upd_start, result, pending))
+
+        assert api.send_message.await_count == 2
+        first_markup = api.send_message.await_args_list[0].kwargs["reply_markup"]
+        second_markup = api.send_message.await_args_list[1].kwargs["reply_markup"]
+        assert isinstance(first_markup, InlineKeyboardMarkup)
+        assert isinstance(second_markup, ReplyKeyboardMarkup)
+        assert second_markup.is_persistent is True
