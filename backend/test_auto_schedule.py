@@ -1226,6 +1226,23 @@ def test_pre_upgrade_skipped_error_and_post_upgrade_blocked_recovery(
             }
         )
         with c.app.state.db.transaction(True) as store:
+            store.save(
+                Task(
+                    id="legacy-task",
+                    account_id="mock",
+                    policy=Policy(),
+                    template_id=None,
+                    status="cancelled",
+                    created_at=datetime(2026, 12, 22, 1, 1, tzinfo=UTC),
+                    deadline=datetime(2026, 12, 22, 15, 0, tzinfo=UTC),
+                    next_attempt_at=None,
+                    attempts=1,
+                    current_gpu="G4",
+                    session_id=None,
+                    error=None,
+                    finished_at=datetime(2026, 12, 22, 1, 2, tzinfo=UTC),
+                )
+            )
             store.sql(
                 "INSERT INTO records(kind,id,slot,payload) VALUES('AutoScheduleState','settings',NULL,:payload)",
                 payload=legacy,
@@ -1245,7 +1262,7 @@ def test_pre_upgrade_skipped_error_and_post_upgrade_blocked_recovery(
         with c.app.state.db.transaction() as store:
             assert (
                 auto_schedule.load(store).consumed_window_key
-                == "2026-12-22T01:00Z/2026-12-22T15:00Z"
+                == "2026-12-22T01:01:00+00:00/2026-12-22T15:00:00+00:00"
             )
         tick(c)
         assert c.get("/api/v1/dashboard").json()["task"] is None
@@ -1354,3 +1371,125 @@ def test_pre_upgrade_blocked_then_error_not_falsely_consumed(tmp_path, monkeypat
         tick(c)
         assert c.get(SCHED).json()["last_outcome"] == "triggered"
         assert c.get("/api/v1/dashboard").json()["task"] is not None
+
+
+def _save_legacy_task(store, task_id, created_at, deadline):
+    store.save(
+        Task(
+            id=task_id,
+            account_id="mock",
+            policy=Policy(),
+            template_id=None,
+            status="cancelled",
+            created_at=created_at,
+            deadline=deadline,
+            next_attempt_at=None,
+            attempts=1,
+            current_gpu="G4",
+            session_id=None,
+            error=None,
+            finished_at=created_at + timedelta(minutes=1),
+        )
+    )
+
+
+def test_pre_upgrade_round6_task_bounds_no_false_block_or_duplicate(
+    tmp_path, monkeypatch
+):
+    # P2 #1: 01:00-15:00 triggered (task 01:01Z..15:00Z), then 00:00-23:00 hit skipped_blocked,
+    # then skipped_error -> upgrading & setting non-overlapping [15:00Z, 23:00Z) MUST trigger.
+    make_clock(monkeypatch, datetime(2026, 12, 22, 15, 2, tzinfo=UTC))
+    with client(subdir(tmp_path, "legacy-no-false-block")) as c:
+        legacy = json.dumps(
+            {
+                "enabled": True,
+                "timezone": "UTC",
+                "start_time": "00:00",
+                "end_time": "23:00",
+                "weekdays": [1, 2, 3, 4, 5, 6, 7],
+                "policy": None,
+                "template_id": None,
+                "last_window_key": "2026-12-22T00:00Z/2026-12-22T23:00Z",
+                "last_triggered_at": "2026-12-22T01:01:00Z",
+                "last_task_id": "legacy-task",
+                "last_checked_at": "2026-12-22T15:01:00Z",
+                "last_outcome": "skipped_error",
+                "last_error": "rate_limited",
+                "next_check_at": None,
+                "updated_at": "2026-12-22T15:00:00Z",
+            }
+        )
+        with c.app.state.db.transaction(True) as store:
+            _save_legacy_task(
+                store,
+                "legacy-task",
+                datetime(2026, 12, 22, 1, 1, tzinfo=UTC),
+                datetime(2026, 12, 22, 15, 0, tzinfo=UTC),
+            )
+            store.sql(
+                "INSERT INTO records(kind,id,slot,payload) VALUES('AutoScheduleState','settings',NULL,:payload)",
+                payload=legacy,
+            )
+        send(
+            c,
+            SCHED,
+            {
+                "enabled": True,
+                "timezone": "UTC",
+                "start_time": "15:00",
+                "end_time": "23:00",
+                "weekdays": [1, 2, 3, 4, 5, 6, 7],
+            },
+            method="PUT",
+        )
+        tick(c)
+        assert c.get(SCHED).json()["last_outcome"] == "triggered"
+        assert c.get("/api/v1/dashboard").json()["task"] is not None
+
+    # P2 #2: 01:00-15:00 triggered (task 01:01Z..15:00Z), old master rewrote last_window_key to 03:00-15:00,
+    # then skipped_error -> upgrading & editing to overlapping [09:00Z, 23:00Z) MUST NOT duplicate.
+    with client(subdir(tmp_path, "legacy-rewritten-key")) as c:
+        legacy = json.dumps(
+            {
+                "enabled": True,
+                "timezone": "UTC",
+                "start_time": "03:00",
+                "end_time": "15:00",
+                "weekdays": [1, 2, 3, 4, 5, 6, 7],
+                "policy": None,
+                "template_id": None,
+                "last_window_key": "2026-12-22T03:00Z/2026-12-22T15:00Z",
+                "last_triggered_at": "2026-12-22T01:01:00Z",
+                "last_task_id": "legacy-task",
+                "last_checked_at": "2026-12-22T15:01:00Z",
+                "last_outcome": "skipped_error",
+                "last_error": "rate_limited",
+                "next_check_at": None,
+                "updated_at": "2026-12-22T15:00:00Z",
+            }
+        )
+        with c.app.state.db.transaction(True) as store:
+            _save_legacy_task(
+                store,
+                "legacy-task",
+                datetime(2026, 12, 22, 1, 1, tzinfo=UTC),
+                datetime(2026, 12, 22, 15, 0, tzinfo=UTC),
+            )
+            store.sql(
+                "INSERT INTO records(kind,id,slot,payload) VALUES('AutoScheduleState','settings',NULL,:payload)",
+                payload=legacy,
+            )
+        send(
+            c,
+            SCHED,
+            {
+                "enabled": True,
+                "timezone": "UTC",
+                "start_time": "09:00",
+                "end_time": "23:00",
+                "weekdays": [1, 2, 3, 4, 5, 6, 7],
+            },
+            method="PUT",
+        )
+        tick(c)
+        assert c.get("/api/v1/dashboard").json()["task"] is None

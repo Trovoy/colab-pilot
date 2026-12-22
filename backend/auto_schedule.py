@@ -13,6 +13,7 @@ from models import (
     AutoScheduleOutcome,
     ErrorCode,
     Policy,
+    Task,
     Template,
 )
 from storage import Problem, now
@@ -60,10 +61,13 @@ def parse_window_key(key: str | None) -> tuple[datetime, datetime] | None:
     if len(parts) != 2:
         return None
     try:
-        start = datetime.strptime(parts[0], "%Y-%m-%dT%H:%MZ").replace(tzinfo=UTC)
-        end = datetime.strptime(parts[1], "%Y-%m-%dT%H:%MZ").replace(tzinfo=UTC)
+        start = datetime.fromisoformat(parts[0].replace("Z", "+00:00"))
+        end = datetime.fromisoformat(parts[1].replace("Z", "+00:00"))
     except ValueError:
         return None
+    if start.tzinfo is None or end.tzinfo is None:
+        return None
+    start, end = start.astimezone(UTC), end.astimezone(UTC)
     return (start, end) if end > start else None
 
 
@@ -159,24 +163,39 @@ def view(state: AutoScheduleState, at: datetime) -> AutoSchedule:
     )
 
 
-def _consumed_key(state: AutoScheduleState) -> str | None:
-    if state.consumed_window_key is not None:
-        return state.consumed_window_key or None
-    if not state.last_window_key:
-        return None
-    if state.last_outcome in ("triggered", "skipped_busy"):
+def _infer_legacy_consumed_key(store, state: AutoScheduleState) -> str:
+    if state.last_outcome == "skipped_busy" and state.last_window_key:
         return state.last_window_key
-    if state.last_triggered_at is not None:
-        bounds = parse_window_key(state.last_window_key)
-        if bounds and bounds[0] <= state.last_triggered_at.astimezone(UTC) < bounds[1]:
-            return state.last_window_key
-    return None
+    task = store.get(Task, state.last_task_id, False) if state.last_task_id else None
+    task_bounds = (
+        (task.created_at.astimezone(UTC), task.deadline.astimezone(UTC))
+        if task and task.created_at < task.deadline
+        else None
+    )
+    if state.last_outcome == "triggered" and state.last_window_key:
+        win_bounds = parse_window_key(state.last_window_key)
+        if task_bounds and win_bounds:
+            start = min(win_bounds[0], task_bounds[0])
+            end = max(win_bounds[1], task_bounds[1])
+            return f"{start.isoformat()}/{end.isoformat()}"
+        return state.last_window_key
+    if task_bounds:
+        return f"{task_bounds[0].isoformat()}/{task_bounds[1].isoformat()}"
+    return ""
 
 
 def is_window_consumed(state: AutoScheduleState, slot: WindowSlot) -> bool:
     if state.last_window_key and state.last_window_key == slot.key:
         return True
-    consumed = _consumed_key(state)
+    consumed = (
+        state.consumed_window_key
+        if state.consumed_window_key is not None
+        else (
+            state.last_window_key
+            if state.last_outcome in ("triggered", "skipped_busy")
+            else None
+        )
+    )
     if not consumed:
         return False
     if consumed == slot.key:
@@ -200,7 +219,10 @@ def pending_window(state: AutoScheduleState, at: datetime) -> WindowSlot | None:
 
 
 def load(store) -> AutoScheduleState:
-    return store.get(AutoScheduleState, "settings", False) or AutoScheduleState()
+    state = store.get(AutoScheduleState, "settings", False) or AutoScheduleState()
+    if state.consumed_window_key is None:
+        state.consumed_window_key = _infer_legacy_consumed_key(store, state)
+    return state
 
 
 def validate_input(
@@ -263,7 +285,7 @@ def save_input(
         policy=data.policy.model_copy(deep=True) if data.policy else None,
         template_id=template_id,
         last_window_key=last_window_key,
-        consumed_window_key=_consumed_key(old) or "",
+        consumed_window_key=old.consumed_window_key or "",
         last_triggered_at=old.last_triggered_at,
         last_task_id=old.last_task_id,
         last_checked_at=old.last_checked_at,
@@ -289,7 +311,7 @@ def record_outcome(
     consume_window: bool = True,
 ) -> AutoScheduleState:
     state = load(store)
-    state.consumed_window_key = _consumed_key(state) or ""
+    state.consumed_window_key = state.consumed_window_key or ""
     before = (
         state.last_window_key,
         state.last_outcome,
