@@ -283,6 +283,7 @@ def record_outcome(
     consume_window: bool = True,
 ) -> AutoScheduleState:
     state = load(store)
+    state.consumed_window_key = _consumed_key(state)
     before = (
         state.last_window_key,
         state.last_outcome,
