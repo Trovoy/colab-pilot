@@ -252,3 +252,51 @@ def test_deeply_nested_json_error_body_falls_back_safely(monkeypatch):
     attempt_503 = _attempt(_FakeAssignTransport(post_status=503, post_body="{}"))
     with pytest.raises(OSError):
         asyncio.run(attempt_503.allocate(Gpu.G4))
+
+
+def test_live_http_503_reconciles_to_provider_unavailable(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    import colab_runtime as cr
+    from storage import now
+    from test_colab_live import (
+        TASK,
+        authorize,
+        fake_live_google,
+        live_alloc_client,
+        send,
+    )
+
+    state = fake_live_google(monkeypatch)
+
+    def gateway_503(*args, **kwargs):
+        resp = requests.Response()
+        resp.status_code = 503
+        resp.reason = "Service Unavailable"
+        raise client.ColabRequestError(
+            "503", request=None, response=resp, response_body="<html>503</html>"
+        )
+
+    monkeypatch.setattr(cr.client.Client, "_post_assignment", gateway_503)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        send(c, TASK, {"account_id": authorize(c)})
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction(True) as store:
+            task = store.active(cr.Task)
+            assert task.status == "reconciling"
+            assert task.error == "allocation_uncertain"
+            assert len(store.all(cr.ReconcileHint)) == 1
+            task.next_attempt_at = now()
+            store.save(task, True)
+            record = store.all(cr.AttemptRecord)[0]
+            record.finished_at -= timedelta(seconds=61)
+            store.save(record)
+        asyncio.run(runtime.tick())
+        with runtime.db.transaction() as store:
+            task = store.active(cr.Task)
+            assert task.status == "waiting"
+            assert task.error == "provider_unavailable"
+            assert task.next_attempt_at > now()
+            assert store.all(cr.ReconcileHint) == []
+        assert not state["assigned"]
