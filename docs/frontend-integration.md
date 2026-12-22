@@ -1,6 +1,16 @@
-# Frontend integration · 0.8.0
+# Frontend integration · 0.9.0
 
 The target API is contracts/openapi.json. Generate types from components.schemas. Match examples/http.json by operationId. All examples are synthetic. contracts/websocket.md defines the event transport. A schema entry does not imply the feature is live. Treat 501 unsupported as disabled and never substitute sample data in production.
+
+## Changes for the frontend in v0.9.0
+
+- `GET /api/v1/scheduler/schedule` returns `AutoSchedule`; `PUT /api/v1/scheduler/schedule` accepts `AutoScheduleInput` (requires `Idempotency-Key`) and stays editable while a task or session is active. Default `enabled` is `false`.
+- Default the timezone picker to the browser's local IANA timezone (e.g. `Intl.DateTimeFormat().resolvedOptions().timeZone` or `Asia/Taipei`). Support overnight windows where `end_time < start_time` (reject `start_time == end_time`).
+- Show ISO weekday chips (`1` Monday through `7` Sunday, at least one selected, no duplicates).
+- Allow either inheriting saved `Settings.policy` (`policy: null`) or specifying a custom `policy` override. Note clearly in the UI that the created task's `deadline` is governed by the daily window's `end_time` rather than `policy.max_wait_seconds`.
+- Display `active_now`, `current_window_start`/`end`, `next_window_start`/`end`, `last_outcome`, `last_error`, `last_task_id`, and `last_triggered_at` using server-provided UTC timestamps localized for display.
+- In read-only Colab mode, `PUT` with `enabled: true` returns `501 unsupported`; treat enabling as disabled while still allowing inspection and `enabled: false`.
+- Subscribe to WebSocket event `auto_schedule.updated` (`resource_id: null`) to invalidate `GET /api/v1/scheduler/schedule`.
 
 ## Changes for the frontend in v0.6.0–v0.8.0
 

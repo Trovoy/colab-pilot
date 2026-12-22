@@ -1,5 +1,16 @@
 # Contract changes
 
+## 0.9.0 - 2026-12-22
+
+Adds opt-in daily scheduled time-window GPU auto-grab (default `enabled: false`). Existing routes and the 12 Telegram notification keys remain unchanged.
+
+- `GET /api/v1/scheduler/schedule` returns `AutoSchedule` (configuration plus server-computed `active_now`, `current_window_start`/`end`, `next_window_start`/`end`, and last trigger/skip audit fields).
+- `PUT /api/v1/scheduler/schedule` accepts `AutoScheduleInput` (`enabled`, IANA `timezone`, `start_time` / `end_time` as `HH:MM`, `weekdays` ISO `1..7`, optional `policy` override, optional `template_id`) and returns `AutoSchedule`. Editable even while a task or session is active; requires `Idempotency-Key`.
+- Adds `AutoScheduleOutcome` enum (`triggered`, `skipped_busy`, `skipped_readonly`, `skipped_no_account`, `skipped_blocked`, `skipped_error`) and WebSocket `EventType` value `auto_schedule.updated` (`resource_id: null`).
+- Overnight windows (`end_time < start_time`) span into the next local calendar day keyed to `start_time`'s weekday and handle DST transitions. `start_time == end_time` and duplicate weekdays return `422 invalid_request`.
+- Each window triggers at most once (persisted across cancels, releases, toggles, and restarts) and caps the created task's `deadline` to `window_end`. Active manual tasks, owned sessions, or external Colab sessions mark `skipped_busy` without double-allocating.
+- In read-only Colab mode (`PILOT_COLAB_ALLOW_ALLOCATE=false`), `GET` and `PUT` with `enabled: false` succeed; `PUT` with `enabled: true` returns `501 unsupported`.
+
 ## 0.8.0 - 2026-12-21
 
 Document the nine existing session and WebAuthn routes and the pilot_session cookie. These routes do not require Idempotency-Key. Public operations declare security: []. Send browser writes from PILOT_ORIGIN. Passkeys require user verification. Login throttling returns 429 with Retry-After. Analytics returns null for an unknown CU estimate. A live extension can return 409 rate_unknown or low_balance. Cancellation during allocation retains the slot until reconciliation or release finishes.

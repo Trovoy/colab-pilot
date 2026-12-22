@@ -8,7 +8,7 @@ import web_auth as w
 from plugin_schemas import catalog
 
 ROOT = Path(__file__).resolve().parents[1] / "contracts"
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 schemas = {}
 paths = {}
@@ -182,6 +182,28 @@ def route(method, path, out, body=None, page=False, filters=None):
         ).model_dump(mode="json")
     if out == m.Telegram:
         example["events"] = m.notifications()
+    if out == m.AutoSchedule:
+        example.update(
+            enabled=False,
+            timezone="UTC",
+            start_time="02:00",
+            end_time="08:00",
+            weekdays=[1, 2, 3, 4, 5, 6, 7],
+            policy=None,
+            template_id=None,
+            active_now=False,
+            current_window_start=None,
+            current_window_end=None,
+            next_window_start=None,
+            next_window_end=None,
+            last_window_key=None,
+            last_triggered_at=None,
+            last_task_id=None,
+            last_checked_at=None,
+            last_outcome=None,
+            last_error=None,
+            updated_at=None,
+        )
     if out == m.Deployment and not page:
         example["stages"] = [
             {"name": name.value, "status": "pending"} for name in m.StageName
@@ -243,6 +265,16 @@ def route(method, path, out, body=None, page=False, filters=None):
         if body == m.Schedule:
             request["policy"] = m.Policy().model_dump(mode="json")
             request["account_id"] = "mock"
+        if body == m.AutoScheduleInput:
+            request.update(
+                enabled=True,
+                timezone="Asia/Taipei",
+                start_time="02:00",
+                end_time="08:00",
+                weekdays=[1, 2, 3, 4, 5, 6, 7],
+                policy=None,
+                template_id=None,
+            )
         entry["requestBody"] = {"required": True, "content": media(s, request)}
         examples[op]["request"] = request
     paths.setdefault("/api/v1/" + path, {})[method] = entry
@@ -332,6 +364,8 @@ route("post", "deployments/{id}/cancel", m.Deployment)
 route("delete", "templates/{id}", m.Ack)
 route("put", "templates/{id}", m.Template, m.TemplateInput)
 route("put", "settings", m.Settings, m.Settings)
+route("get", "scheduler/schedule", m.AutoSchedule)
+route("put", "scheduler/schedule", m.AutoSchedule, m.AutoScheduleInput)
 route("put", "telegram", m.Telegram, m.Toggle)
 route("get", "plugins/schemas", m.PluginSchema, page=True, filters={"kind": m.Kind})
 route("post", "telegram/test", m.Ack)

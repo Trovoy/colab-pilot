@@ -2,7 +2,7 @@
   "get_system_health": {
     "response": {
       "status": "ok",
-      "version": "0.8.0",
+      "version": "0.9.0",
       "provider": "disabled"
     }
   },
@@ -10,7 +10,7 @@
     "response": {
       "health": {
         "status": "ok",
-        "version": "0.8.0",
+        "version": "0.9.0",
         "provider": "disabled"
       },
       "account": null,
@@ -1100,6 +1100,85 @@
       "reserve_cu": 50,
       "claim_minutes": 15,
       "release_on_deploy_failure": true
+    }
+  },
+  "get_scheduler_schedule": {
+    "response": {
+      "enabled": false,
+      "timezone": "UTC",
+      "start_time": "02:00",
+      "end_time": "08:00",
+      "weekdays": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "policy": null,
+      "template_id": null,
+      "active_now": false,
+      "current_window_start": null,
+      "current_window_end": null,
+      "next_window_start": null,
+      "next_window_end": null,
+      "last_window_key": null,
+      "last_triggered_at": null,
+      "last_task_id": null,
+      "last_checked_at": null,
+      "last_outcome": null,
+      "last_error": null,
+      "updated_at": null
+    }
+  },
+  "put_scheduler_schedule": {
+    "response": {
+      "enabled": false,
+      "timezone": "UTC",
+      "start_time": "02:00",
+      "end_time": "08:00",
+      "weekdays": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "policy": null,
+      "template_id": null,
+      "active_now": false,
+      "current_window_start": null,
+      "current_window_end": null,
+      "next_window_start": null,
+      "next_window_end": null,
+      "last_window_key": null,
+      "last_triggered_at": null,
+      "last_task_id": null,
+      "last_checked_at": null,
+      "last_outcome": null,
+      "last_error": null,
+      "updated_at": null
+    },
+    "request": {
+      "enabled": true,
+      "timezone": "Asia/Taipei",
+      "start_time": "02:00",
+      "end_time": "08:00",
+      "weekdays": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "policy": null,
+      "template_id": null
     }
   },
   "put_telegram": {

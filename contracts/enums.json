@@ -44,6 +44,7 @@
     "session.released",
     "log.created",
     "settings.updated",
+    "auto_schedule.updated",
     "template.updated",
     "resync_required"
   ],
@@ -111,6 +112,14 @@
     "session.stopping",
     "session.disconnected",
     "session.released"
+  ],
+  "AutoScheduleOutcome": [
+    "triggered",
+    "skipped_busy",
+    "skipped_readonly",
+    "skipped_no_account",
+    "skipped_blocked",
+    "skipped_error"
   ],
   "Log.level": [
     "info",

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Colab Pilot",
-    "version": "0.8.0",
+    "version": "0.9.0",
     "description": "Target contract. Example values are synthetic. See websocket.md for /api/v1/ws."
   },
   "security": [
@@ -38,7 +38,7 @@
                 },
                 "example": {
                   "status": "ok",
-                  "version": "0.8.0",
+                  "version": "0.9.0",
                   "provider": "disabled"
                 }
               }
@@ -102,7 +102,7 @@
                 "example": {
                   "health": {
                     "status": "ok",
-                    "version": "0.8.0",
+                    "version": "0.9.0",
                     "provider": "disabled"
                   },
                   "account": null,
@@ -4804,6 +4804,216 @@
         }
       }
     },
+    "/api/v1/scheduler/schedule": {
+      "get": {
+        "operationId": "get_scheduler_schedule",
+        "tags": [
+          "scheduler"
+        ],
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Snapshot after acceptance",
+            "headers": {
+              "X-Request-ID": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoSchedule"
+                },
+                "example": {
+                  "enabled": false,
+                  "timezone": "UTC",
+                  "start_time": "02:00",
+                  "end_time": "08:00",
+                  "weekdays": [
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7
+                  ],
+                  "policy": null,
+                  "template_id": null,
+                  "active_now": false,
+                  "current_window_start": null,
+                  "current_window_end": null,
+                  "next_window_start": null,
+                  "next_window_end": null,
+                  "last_window_key": null,
+                  "last_triggered_at": null,
+                  "last_task_id": null,
+                  "last_checked_at": null,
+                  "last_outcome": null,
+                  "last_error": null,
+                  "updated_at": null
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/400"
+          },
+          "401": {
+            "$ref": "#/components/responses/401"
+          },
+          "403": {
+            "$ref": "#/components/responses/403"
+          },
+          "404": {
+            "$ref": "#/components/responses/404"
+          },
+          "409": {
+            "$ref": "#/components/responses/409"
+          },
+          "422": {
+            "$ref": "#/components/responses/422"
+          },
+          "429": {
+            "$ref": "#/components/responses/429"
+          },
+          "500": {
+            "$ref": "#/components/responses/500"
+          },
+          "501": {
+            "$ref": "#/components/responses/501"
+          },
+          "503": {
+            "$ref": "#/components/responses/503"
+          }
+        }
+      },
+      "put": {
+        "operationId": "put_scheduler_schedule",
+        "tags": [
+          "scheduler"
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Snapshot after acceptance",
+            "headers": {
+              "X-Request-ID": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoSchedule"
+                },
+                "example": {
+                  "enabled": false,
+                  "timezone": "UTC",
+                  "start_time": "02:00",
+                  "end_time": "08:00",
+                  "weekdays": [
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7
+                  ],
+                  "policy": null,
+                  "template_id": null,
+                  "active_now": false,
+                  "current_window_start": null,
+                  "current_window_end": null,
+                  "next_window_start": null,
+                  "next_window_end": null,
+                  "last_window_key": null,
+                  "last_triggered_at": null,
+                  "last_task_id": null,
+                  "last_checked_at": null,
+                  "last_outcome": null,
+                  "last_error": null,
+                  "updated_at": null
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/400"
+          },
+          "401": {
+            "$ref": "#/components/responses/401"
+          },
+          "403": {
+            "$ref": "#/components/responses/403"
+          },
+          "404": {
+            "$ref": "#/components/responses/404"
+          },
+          "409": {
+            "$ref": "#/components/responses/409"
+          },
+          "422": {
+            "$ref": "#/components/responses/422"
+          },
+          "429": {
+            "$ref": "#/components/responses/429"
+          },
+          "500": {
+            "$ref": "#/components/responses/500"
+          },
+          "501": {
+            "$ref": "#/components/responses/501"
+          },
+          "503": {
+            "$ref": "#/components/responses/503"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutoScheduleInput"
+              },
+              "example": {
+                "enabled": true,
+                "timezone": "Asia/Taipei",
+                "start_time": "02:00",
+                "end_time": "08:00",
+                "weekdays": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7
+                ],
+                "policy": null,
+                "template_id": null
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/plugins/schemas": {
       "get": {
         "operationId": "get_plugins_schemas",
@@ -5800,6 +6010,7 @@
           "session.released",
           "log.created",
           "settings.updated",
+          "auto_schedule.updated",
           "template.updated",
           "resync_required"
         ],
@@ -8080,6 +8291,314 @@
           "blockers"
         ],
         "title": "DeploymentPlan",
+        "type": "object"
+      },
+      "AutoScheduleOutcome": {
+        "enum": [
+          "triggered",
+          "skipped_busy",
+          "skipped_readonly",
+          "skipped_no_account",
+          "skipped_blocked",
+          "skipped_error"
+        ],
+        "title": "AutoScheduleOutcome",
+        "type": "string"
+      },
+      "AutoSchedule": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "default": false,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "timezone": {
+            "default": "UTC",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Timezone",
+            "type": "string"
+          },
+          "start_time": {
+            "default": "02:00",
+            "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$",
+            "title": "Start Time",
+            "type": "string"
+          },
+          "end_time": {
+            "default": "08:00",
+            "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$",
+            "title": "End Time",
+            "type": "string"
+          },
+          "weekdays": {
+            "default": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "items": {
+              "maximum": 7,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "maxItems": 7,
+            "minItems": 1,
+            "title": "Weekdays",
+            "type": "array"
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Policy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "template_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Template Id"
+          },
+          "active_now": {
+            "default": false,
+            "title": "Active Now",
+            "type": "boolean"
+          },
+          "current_window_start": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Current Window Start"
+          },
+          "current_window_end": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Current Window End"
+          },
+          "next_window_start": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Next Window Start"
+          },
+          "next_window_end": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Next Window End"
+          },
+          "last_window_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Window Key"
+          },
+          "last_triggered_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Triggered At"
+          },
+          "last_task_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Task Id"
+          },
+          "last_checked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Checked At"
+          },
+          "last_outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoScheduleOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorCode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Updated At"
+          }
+        },
+        "title": "AutoSchedule",
+        "type": "object"
+      },
+      "AutoScheduleInput": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "default": false,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "timezone": {
+            "default": "UTC",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Timezone",
+            "type": "string"
+          },
+          "start_time": {
+            "default": "02:00",
+            "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$",
+            "title": "Start Time",
+            "type": "string"
+          },
+          "end_time": {
+            "default": "08:00",
+            "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$",
+            "title": "End Time",
+            "type": "string"
+          },
+          "weekdays": {
+            "default": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "items": {
+              "maximum": 7,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "maxItems": 7,
+            "minItems": 1,
+            "title": "Weekdays",
+            "type": "array"
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Policy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "template_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Template Id"
+          }
+        },
+        "title": "AutoScheduleInput",
         "type": "object"
       },
       "Toggle": {

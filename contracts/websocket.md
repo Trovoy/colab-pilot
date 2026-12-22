@@ -1,4 +1,4 @@
-# Event stream v0.8.0
+# Event stream v0.9.0
 
 With a valid HttpOnly pilot_session cookie, send {"type":"authenticate","use_cookie":true,"after":0} instead of the token frame. The same Origin and cursor rules apply.
 
@@ -16,6 +16,7 @@ All subsequent frames conform to OpenAPI Event. See examples/event.json and enum
 | account.* | Account ID, refresh accounts and dashboard |
 | template.updated | Template ID, refresh list including after deletion |
 | settings.updated | null, refresh settings |
+| auto_schedule.updated | null, refresh scheduler/schedule |
 | log.created | Parent ID, append embedded Log once by log.id |
 | resync_required | null, reload all snapshots |
 
