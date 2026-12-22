@@ -1,0 +1,131 @@
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from aiogram.types import ForceReply, InlineKeyboardMarkup, ReplyKeyboardMarkup
+
+import telegram_bot
+from test_colab_live import authorize, fake_live_google, live_alloc_client
+from test_integrations import client, live_client, message
+
+
+def _enable(c):
+    service = c.app.state.bot
+    with c.app.state.db.transaction(True) as store:
+        cfg = telegram_bot.state(store)
+        cfg.enabled = True
+        store.save(cfg)
+    service.user = 123
+    return service
+
+
+def test_quick_keyboard_buttons_parse_and_respect_auth_checks():
+    assert telegram_bot.parse(message(1, "📊 状态"), 123) == ("status", "", None)
+    assert telegram_bot.parse(message(2, "💰 余额"), 123) == ("balance", "", None)
+    assert telegram_bot.parse(message(3, "🗓 每日开抢"), 123) == ("daily", "", None)
+    assert telegram_bot.parse(message(4, "⚡ 自动抢卡"), 123) == ("auto", "", None)
+    assert telegram_bot.parse(message(5, "🎯 抢 G4"), 123) == ("g4", "", None)
+    assert telegram_bot.parse(message(6, "🔥 抢 H100"), 123) == ("h100", "", None)
+    assert telegram_bot.parse(message(7, "💎 抢 A100"), 123) == ("a100", "", None)
+    assert telegram_bot.parse(message(8, "🛑 取消排队"), 123) == ("cancel", "", None)
+    assert telegram_bot.parse(message(9, "⏹ 释放实例"), 123) == ("stop", "", None)
+    assert telegram_bot.parse(message(10, "⏱ 延长10分"), 123) == ("extend", "10", None)
+    assert telegram_bot.parse(message(11, "📖 帮助"), 123) == ("help", "", None)
+
+    # Unauthorized user, non-private chat, or stale message must still be rejected.
+    assert telegram_bot.parse(message(12, "⚡ 自动抢卡", user=999), 123) is None
+    assert telegram_bot.parse(message(13, "⚡ 自动抢卡", chat="group"), 123) is None
+    assert telegram_bot.parse(message(14, "⚡ 自动抢卡", age=300), 123) is None
+
+
+def test_every_keyboard_row_label_is_mapped():
+    for rows in (telegram_bot.LIVE_KEYBOARD_ROWS, telegram_bot.READONLY_KEYBOARD_ROWS):
+        for row in rows:
+            for label in row:
+                assert label in telegram_bot.QUICK_KEYBOARD_ACTIONS
+
+
+def test_respond_attaches_persistent_keyboard_without_overriding_inline_or_force_reply(
+    tmp_path,
+):
+    async def exercise(service):
+        api = SimpleNamespace(
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=10)),
+            answer_callback_query=AsyncMock(),
+            delete_messages=AsyncMock(),
+        )
+        pending = set()
+
+        # Regular text reply without inline keyboard gets persistent ReplyKeyboardMarkup.
+        upd_help = message(1, "📖 帮助")
+        await service.respond(api, upd_help, service.process(upd_help), pending)
+        markup = api.send_message.await_args.kwargs["reply_markup"]
+        assert isinstance(markup, ReplyKeyboardMarkup)
+        assert markup.is_persistent is True
+        assert markup.resize_keyboard is True
+        labels = [btn.text for row in markup.keyboard for btn in row]
+        assert "⚡ 自动抢卡" in labels and "📊 状态" in labels
+
+        # Daily card returns InlineKeyboardMarkup and must NOT be replaced.
+        upd_daily = message(2, "🗓 每日开抢")
+        await service.respond(api, upd_daily, service.process(upd_daily), pending)
+        assert isinstance(
+            api.send_message.await_args.kwargs["reply_markup"], InlineKeyboardMarkup
+        )
+
+        # Trigger a task and verify ForceReply is preserved on custom wait prompt.
+        upd_g4 = message(3, "🎯 抢 G4")
+        await service.respond(api, upd_g4, service.process(upd_g4), pending)
+        assert isinstance(
+            api.send_message.await_args.kwargs["reply_markup"], ReplyKeyboardMarkup
+        )
+        with c.app.state.db.transaction() as store:
+            task_id = store.active(telegram_bot.Task).id
+        upd_custom = message(4, "", callback=f"wait_custom:{task_id}")
+        await service.respond(api, upd_custom, service.process(upd_custom), pending)
+        assert isinstance(
+            api.send_message.await_args.kwargs["reply_markup"], ForceReply
+        )
+
+        # Temporary WaitUpdated reply must not attach reply keyboard.
+        upd_wait = message(5, "/wait 3h")
+        await service.respond(api, upd_wait, service.process(upd_wait), pending)
+        assert api.send_message.await_args.kwargs["reply_markup"] is None
+        for job in list(pending):
+            job.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    with client(tmp_path) as c:
+        service = _enable(c)
+        asyncio.run(exercise(service))
+
+
+def test_readonly_colab_mode_uses_readonly_keyboard_and_blocks_allocate_buttons(
+    tmp_path, monkeypatch
+):
+    with live_client(tmp_path, monkeypatch) as c:
+        service = _enable(c)
+        kb = service.reply_keyboard()
+        assert isinstance(kb, ReplyKeyboardMarkup)
+        assert kb.is_persistent is True
+        labels = [btn.text for row in kb.keyboard for btn in row]
+        assert labels == ["📊 状态", "💰 余额", "📖 帮助"]
+
+        refused, inline = service.process(message(1, "⚡ 自动抢卡"))
+        assert "只读模式" in refused
+        assert inline is None
+
+
+def test_live_colab_mode_quick_buttons_schedule_and_cancel(tmp_path, monkeypatch):
+    fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        authorize(c)
+        service = _enable(c)
+        kb = service.reply_keyboard()
+        labels = [btn.text for row in kb.keyboard for btn in row]
+        assert "⚡ 自动抢卡" in labels and "🛑 取消排队" in labels
+
+        created_text, _ = service.process(message(1, "⚡ 自动抢卡"))
+        assert "已提交抢卡任务" in created_text
+        cancelled_text, _ = service.process(message(2, "🛑 取消排队"))
+        assert "已取消" in cancelled_text
