@@ -1148,8 +1148,17 @@ class TelegramService:
             and update.message
             and isinstance(result[1], InlineKeyboardMarkup)
         ):
-            parsed = parse(update, self.user)
-            if parsed and parsed[0] in ("start", "help"):
+            text = (update.message.text or "").strip()
+            action = (
+                QUICK_KEYBOARD_ACTIONS[text][0]
+                if text in QUICK_KEYBOARD_ACTIONS
+                else (
+                    text[1:].partition(" ")[0].split("@")[0].lower()
+                    if text.startswith("/")
+                    else None
+                )
+            )
+            if action in ("start", "help"):
                 await bot.send_message(
                     self.user,
                     "⌨️ 底部快捷键盘已就绪",

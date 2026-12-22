@@ -159,3 +159,42 @@ def test_start_and_help_still_enable_keyboard_when_session_is_active(
         assert isinstance(first_markup, InlineKeyboardMarkup)
         assert isinstance(second_markup, ReplyKeyboardMarkup)
         assert second_markup.is_persistent is True
+
+
+def test_help_near_120s_boundary_still_sends_keyboard_after_slow_main_reply(
+    tmp_path, monkeypatch
+):
+    from datetime import timedelta
+
+    fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        authorize(c)
+        service = _enable(c)
+        runtime = c.app.state.bot.access.runtime
+        service.process(message(1, "🎯 抢 G4"))
+        asyncio.run(runtime.tick())
+
+        upd_help = message(2, "/help", age=119)
+        result = service.process(upd_help)
+        assert isinstance(result[1], InlineKeyboardMarkup)
+
+        # Simulate the first send_message taking 5s so the message is now >120s old.
+        base_now = telegram_bot.now()
+        clock = {"t": base_now}
+        monkeypatch.setattr(telegram_bot, "now", lambda: clock["t"])
+
+        async def slow_send(*args, **kwargs):
+            clock["t"] = base_now + timedelta(seconds=5)
+            return SimpleNamespace(message_id=21)
+
+        api = SimpleNamespace(
+            send_message=AsyncMock(side_effect=slow_send),
+            answer_callback_query=AsyncMock(),
+            delete_messages=AsyncMock(),
+        )
+        asyncio.run(service.respond(api, upd_help, result, set()))
+        assert api.send_message.await_count == 2
+        assert isinstance(
+            api.send_message.await_args_list[1].kwargs["reply_markup"],
+            ReplyKeyboardMarkup,
+        )
