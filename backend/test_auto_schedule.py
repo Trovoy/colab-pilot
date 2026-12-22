@@ -1198,3 +1198,112 @@ def test_p1_legacy_row_upgrade_preserves_consumed_window(tmp_path, monkeypatch):
         )
         tick(c)
         assert c.get("/api/v1/dashboard").json()["task"] is None
+
+
+def test_pre_upgrade_skipped_error_and_post_upgrade_blocked_recovery(
+    tmp_path, monkeypatch
+):
+    # Pre-upgrade row: [01:00Z, 15:00Z) triggered, then adjacent window hit skipped_error before upgrade.
+    clock = make_clock(monkeypatch, datetime(2026, 12, 22, 15, 2, tzinfo=UTC))
+    with client(subdir(tmp_path, "pre-upgrade-err")) as c:
+        legacy = json.dumps(
+            {
+                "enabled": True,
+                "timezone": "UTC",
+                "start_time": "15:00",
+                "end_time": "23:00",
+                "weekdays": [1, 2, 3, 4, 5, 6, 7],
+                "policy": None,
+                "template_id": None,
+                "last_window_key": "2026-12-22T01:00Z/2026-12-22T15:00Z",
+                "last_triggered_at": "2026-12-22T01:01:00Z",
+                "last_task_id": "legacy-task",
+                "last_checked_at": "2026-12-22T15:01:00Z",
+                "last_outcome": "skipped_error",
+                "last_error": "rate_limited",
+                "next_check_at": None,
+                "updated_at": "2026-12-22T15:00:00Z",
+            }
+        )
+        with c.app.state.db.transaction(True) as store:
+            store.sql(
+                "INSERT INTO records(kind,id,slot,payload) VALUES('AutoScheduleState','settings',NULL,:payload)",
+                payload=legacy,
+            )
+        send(
+            c,
+            SCHED,
+            {
+                "enabled": True,
+                "timezone": "UTC",
+                "start_time": "09:00",
+                "end_time": "23:00",
+                "weekdays": [1, 2, 3, 4, 5, 6, 7],
+            },
+            method="PUT",
+        )
+        with c.app.state.db.transaction() as store:
+            assert (
+                auto_schedule.load(store).consumed_window_key
+                == "2026-12-22T01:00Z/2026-12-22T15:00Z"
+            )
+        tick(c)
+        assert c.get("/api/v1/dashboard").json()["task"] is None
+
+    # Post-upgrade row: skipped_blocked on [01:00Z, 15:00Z) -> skipped_error on [15:00Z, 23:00Z) ->
+    # fixing policy & setting [09:00Z, 23:00Z) MUST still trigger (not falsely treated as consumed).
+    clock[0] = datetime(2026, 12, 22, 1, 1, tzinfo=UTC)
+    with client(subdir(tmp_path, "post-upgrade-blocked")) as c:
+        send(
+            c,
+            SCHED,
+            {
+                "enabled": True,
+                "timezone": "UTC",
+                "start_time": "01:00",
+                "end_time": "15:00",
+                "weekdays": [1, 2, 3, 4, 5, 6, 7],
+                "policy": {"priority": [{"gpu": "G4"}], "max_cu_per_hour": 5},
+            },
+            method="PUT",
+        )
+        tick(c)
+        assert c.get(SCHED).json()["last_outcome"] == "skipped_blocked"
+
+        clock[0] = datetime(2026, 12, 22, 15, 1, tzinfo=UTC)
+        send(
+            c,
+            SCHED,
+            {
+                "enabled": True,
+                "timezone": "UTC",
+                "start_time": "15:00",
+                "end_time": "23:00",
+                "weekdays": [1, 2, 3, 4, 5, 6, 7],
+                "policy": {"priority": [{"gpu": "G4"}], "max_cu_per_hour": 20},
+            },
+            method="PUT",
+        )
+        with c.app.state.db.transaction(True) as store:
+            store.defer("mock", 60)
+        tick(c)
+        assert c.get(SCHED).json()["last_outcome"] == "skipped_error"
+        with c.app.state.db.transaction() as store:
+            assert auto_schedule.load(store).consumed_window_key == ""
+
+        clock[0] = datetime(2026, 12, 22, 15, 2, tzinfo=UTC)
+        send(
+            c,
+            SCHED,
+            {
+                "enabled": True,
+                "timezone": "UTC",
+                "start_time": "09:00",
+                "end_time": "23:00",
+                "weekdays": [1, 2, 3, 4, 5, 6, 7],
+                "policy": {"priority": [{"gpu": "G4"}], "max_cu_per_hour": 20},
+            },
+            method="PUT",
+        )
+        tick(c)
+        assert c.get(SCHED).json()["last_outcome"] == "triggered"

@@ -160,9 +160,14 @@ def view(state: AutoScheduleState, at: datetime) -> AutoSchedule:
 
 
 def _consumed_key(state: AutoScheduleState) -> str | None:
-    if state.consumed_window_key:
-        return state.consumed_window_key
-    if state.last_outcome in ("triggered", "skipped_busy"):
+    if state.consumed_window_key is not None:
+        return state.consumed_window_key or None
+    if state.last_window_key and state.last_outcome in (
+        "triggered",
+        "skipped_busy",
+        "skipped_error",
+        "skipped_no_account",
+    ):
         return state.last_window_key
     return None
 
@@ -257,7 +262,7 @@ def save_input(
         policy=data.policy.model_copy(deep=True) if data.policy else None,
         template_id=template_id,
         last_window_key=last_window_key,
-        consumed_window_key=_consumed_key(old),
+        consumed_window_key=_consumed_key(old) or "",
         last_triggered_at=old.last_triggered_at,
         last_task_id=old.last_task_id,
         last_checked_at=old.last_checked_at,
@@ -283,7 +288,7 @@ def record_outcome(
     consume_window: bool = True,
 ) -> AutoScheduleState:
     state = load(store)
-    state.consumed_window_key = _consumed_key(state)
+    state.consumed_window_key = _consumed_key(state) or ""
     before = (
         state.last_window_key,
         state.last_outcome,
