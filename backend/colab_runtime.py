@@ -25,6 +25,7 @@ from colab_attempt import SingleAttempt, retry_seconds
 from models import (
     AttemptRecord,
     Deployment,
+    ErrorCode,
     Gpu,
     Metrics,
     Rate,
@@ -59,6 +60,11 @@ class OwnedEndpoint(BaseModel):
 
 class CancelIntent(BaseModel):
     id: str
+
+
+class ReconcileHint(BaseModel):
+    id: str
+    error: ErrorCode
 
 
 class PendingHardware(BaseModel):
@@ -841,6 +847,10 @@ class ColabRuntime:
                 remote = next((s for s in inventory if s.id == sid), None)
                 if not remote or not remote.gpu:
                     return
+                store.sql(
+                    "DELETE FROM records WHERE kind='ReconcileHint' AND id=:id",
+                    id=record.id,
+                )
                 pending = PendingHardware(
                     id=record.id,
                     endpoint=lookup.endpoint,
@@ -870,6 +880,11 @@ class ColabRuntime:
                 and lookup.acc.upper() == task.current_gpu.value
                 and lookup.variant == client.Variant.GPU
             ):
+                hint = store.get(ReconcileHint, record.id, False)
+                store.sql(
+                    "DELETE FROM records WHERE kind='ReconcileHint' AND id=:id",
+                    id=record.id,
+                )
                 if cancelling:
                     finish(store, current, "cancelled")
                 elif now() >= current.deadline:
@@ -877,7 +892,7 @@ class ColabRuntime:
                 else:
                     delay = retry_delay(task.policy, task.attempts - 1, None, random())
                     current.status = "waiting"
-                    current.error = "network_error"
+                    current.error = hint.error if hint else "network_error"
                     current.next_attempt_at = min(current.deadline, add(now(), delay))
                     store.transition(current, "task.updated", True)
                 record_result(store, current)
@@ -1103,7 +1118,12 @@ class ColabRuntime:
             await self._verify_hardware(reserved, pending, provider.proxy)
             return
         await asyncio.to_thread(self._save_if_refreshed, vault_id, email, raw, creds)
-        self._complete_attempt(reserved, result, account.balance_cu)
+        self._complete_attempt(
+            reserved,
+            result,
+            account.balance_cu,
+            reconcile_error=provider.reconcile_error,
+        )
 
     async def _verify_hardware(self, task, pending, proxy=None):
         target = task.policy.priority[(task.attempts - 1) % len(task.policy.priority)]
@@ -1258,7 +1278,9 @@ class ColabRuntime:
         with self.db.transaction(True) as store:
             store.save(pending)
 
-    def _complete_attempt(self, reserved, result, balance, pending=None):
+    def _complete_attempt(
+        self, reserved, result, balance, pending=None, reconcile_error=None
+    ):
         with self.db.transaction(True) as store:
             current = store.active(Task)
             if (
@@ -1289,6 +1311,10 @@ class ColabRuntime:
             if result.state == "cancelled":
                 finish(store, current, "cancelled")
             elif result.state == "reconciling":
+                if reconcile_error and reconcile_error != ErrorCode.NETWORK_ERROR:
+                    store.save(
+                        ReconcileHint(id=attempt_id(current), error=reconcile_error)
+                    )
                 current.next_attempt_at = add(at, 30)
                 current.status = "reconciling"
                 current.error = result.error

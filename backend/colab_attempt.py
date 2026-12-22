@@ -114,7 +114,7 @@ def classify(exc, submitted):
         return Rejected(ErrorCode.PERMISSION_DENIED)
     if status == 412:
         return Rejected(ErrorCode.QUOTA_EXCEEDED)
-    if status in (400, 409, 503):
+    if status in (400, 409):
         rejected = classify_outcome(
             _parse_json_object(getattr(exc, "response_body", None))
         )
@@ -133,11 +133,13 @@ class SingleAttempt:
         self.vram = vram
         self.used = False
         self.proxy = None
+        self.reconcile_error = ErrorCode.NETWORK_ERROR
 
     async def allocate(self, gpu):
         if self.used:
             raise OSError()
         self.used = True
+        self.reconcile_error = ErrorCode.NETWORK_ERROR
         args = dict(
             notebook_hash=self.identifier,
             variant=client.Variant.GPU,
@@ -165,14 +167,17 @@ class SingleAttempt:
             self.proxy = getattr(result, "runtime_proxy_info", None)
             return Allocation(result.endpoint, actual, self.vram.get(actual))
         except client.ColabRequestError as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
             mapped = classify(exc, submitted)
+            if not isinstance(mapped, Rejected) and status in (502, 503, 504):
+                self.reconcile_error = ErrorCode.PROVIDER_UNAVAILABLE
             payload = _parse_json_object(getattr(exc, "response_body", None))
             LOGGER.warning(
                 "colab assign %s failed (%s): exc=%s status=%s outcome=%s -> %s",
                 gpu.value,
                 "post" if submitted else "get",
                 type(exc).__name__,
-                getattr(getattr(exc, "response", None), "status_code", None),
+                status,
                 _normalize_outcome(payload.get("outcome")) if payload else None,
                 mapped.code.value if isinstance(mapped, Rejected) else "reconciling",
             )
