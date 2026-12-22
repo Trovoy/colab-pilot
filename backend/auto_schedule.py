@@ -52,6 +52,20 @@ def parse_hm(value: str) -> tuple[int, int]:
     return int(hour), int(minute)
 
 
+def parse_window_key(key: str | None) -> tuple[datetime, datetime] | None:
+    if not key:
+        return None
+    parts = key.split("/")
+    if len(parts) != 2:
+        return None
+    try:
+        start = datetime.strptime(parts[0], "%Y-%m-%dT%H:%MZ").replace(tzinfo=UTC)
+        end = datetime.strptime(parts[1], "%Y-%m-%dT%H:%MZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return (start, end) if end > start else None
+
+
 def local_to_utc(d: date, hour: int, minute: int, tz) -> datetime:
     naive = datetime(d.year, d.month, d.day, hour, minute)
     u0 = naive.replace(tzinfo=tz, fold=0).astimezone(UTC)
@@ -163,8 +177,12 @@ def load(store) -> AutoScheduleState:
 
 
 def validate_input(
-    store, data: AutoScheduleInput, *, allow_enable: bool = True
-) -> AutoScheduleInput:
+    store,
+    data: AutoScheduleInput,
+    *,
+    allow_enable: bool = True,
+    old: AutoScheduleState | None = None,
+) -> str | None:
     if data.enabled and not allow_enable:
         raise Problem("unsupported", 501)
     try:
@@ -179,9 +197,19 @@ def validate_input(
         import runtime
 
         runtime.validate(data.policy)
-    if data.template_id is not None:
-        deployments.validate(store.get(Template, data.template_id))
-    return data
+    if data.template_id is None:
+        return None
+    if not data.enabled and old is not None and data.template_id == old.template_id:
+        tpl = store.get(Template, data.template_id, False)
+        if not tpl:
+            return None
+        try:
+            deployments.validate(tpl)
+        except Problem:
+            return None
+        return data.template_id
+    deployments.validate(store.get(Template, data.template_id))
+    return data.template_id
 
 
 def save_input(
@@ -191,9 +219,10 @@ def save_input(
     allow_enable: bool = True,
     at: datetime | None = None,
 ) -> AutoSchedule:
-    validate_input(store, data, allow_enable=allow_enable)
-    at = at or now()
     old = load(store)
+    template_id = validate_input(store, data, allow_enable=allow_enable, old=old)
+    at = at or now()
+    at_utc = at.astimezone(UTC)
     last_window_key = (
         old.last_window_key
         if old.last_outcome in ("triggered", "skipped_busy")
@@ -206,7 +235,7 @@ def save_input(
         end_time=data.end_time,
         weekdays=sorted(data.weekdays),
         policy=data.policy.model_copy(deep=True) if data.policy else None,
-        template_id=data.template_id,
+        template_id=template_id,
         last_window_key=last_window_key,
         last_triggered_at=old.last_triggered_at,
         last_task_id=old.last_task_id,
@@ -216,6 +245,12 @@ def save_input(
         next_check_at=None,
         updated_at=at,
     )
+    if old.last_outcome in ("triggered", "skipped_busy") and old.last_window_key:
+        bounds = parse_window_key(old.last_window_key)
+        if bounds and bounds[0] <= at_utc < bounds[1]:
+            new_current, _ = evaluate_windows(updated, at_utc)
+            if new_current is not None:
+                updated.last_window_key = new_current.key
     store.save(updated)
     store.emit("auto_schedule.updated")
     return view(updated, at)

@@ -15,7 +15,7 @@ import runtime
 import storage
 import telegram_bot
 from main import create_app
-from models import AutoSchedule
+from models import AutoSchedule, Policy, Session, Task
 from storage import Problem
 from telegram_bot import BOT_MENU
 from test_colab_live import fake_live_google, live_alloc_client
@@ -607,3 +607,330 @@ def test_telegram_daily_mock_live_and_readonly(tmp_path, monkeypatch):
         refuse_set, _ = bot.process(message(5, "/daily 02:00-08:00"))
         assert "只读" in refuse_set
         assert c.get(SCHED).json()["enabled"] is False
+
+
+def test_blocker1_active_window_edit_rebinds_key(tmp_path, monkeypatch):
+    clock = make_clock(monkeypatch, datetime(2026, 12, 22, 2, 1, tzinfo=UTC))
+    base = {"enabled": True, "timezone": "UTC", "weekdays": [1, 2, 3, 4, 5, 6, 7]}
+    with client(tmp_path) as c:
+        send(
+            c, SCHED, {**base, "start_time": "02:00", "end_time": "08:00"}, method="PUT"
+        )
+        tick(c)
+        first = c.get(SCHED).json()
+        assert first["last_outcome"] == "triggered"
+        tid = first["last_task_id"]
+
+        # Task still active: shortening end_time keeps last_outcome == triggered (not skipped_busy).
+        send(c, f"{TASK}/{tid}/pause")
+        clock[0] = datetime(2026, 12, 22, 2, 10, tzinfo=UTC)
+        send(
+            c, SCHED, {**base, "start_time": "02:00", "end_time": "07:00"}, method="PUT"
+        )
+        tick(c)
+        assert c.get(SCHED).json()["last_outcome"] == "triggered"
+
+        # Cancel task, shorten end_time again (and via off -> edit -> on): MUST NOT re-trigger.
+        send(c, f"{TASK}/{tid}/cancel")
+        clock[0] = datetime(2026, 12, 22, 3, 5, tzinfo=UTC)
+        send(
+            c, SCHED, {**base, "start_time": "02:00", "end_time": "06:00"}, method="PUT"
+        )
+        tick(c)
+        assert c.get("/api/v1/dashboard").json()["task"] is None
+
+        send(
+            c,
+            SCHED,
+            {**base, "enabled": False, "start_time": "02:00", "end_time": "05:00"},
+            method="PUT",
+        )
+        send(
+            c,
+            SCHED,
+            {**base, "enabled": True, "start_time": "02:00", "end_time": "05:00"},
+            method="PUT",
+        )
+        tick(c)
+        assert c.get("/api/v1/dashboard").json()["task"] is None
+
+        # Two-step edit (move out of range, then back inside old window) still stays deduped.
+        send(
+            c, SCHED, {**base, "start_time": "02:00", "end_time": "03:00"}, method="PUT"
+        )
+        send(
+            c, SCHED, {**base, "start_time": "02:00", "end_time": "06:30"}, method="PUT"
+        )
+        tick(c)
+        assert c.get("/api/v1/dashboard").json()["task"] is None
+
+        # After old window ends (08:05), configuring a new window 08:00-10:00 triggers.
+        clock[0] = datetime(2026, 12, 22, 8, 5, tzinfo=UTC)
+        send(
+            c, SCHED, {**base, "start_time": "08:00", "end_time": "10:00"}, method="PUT"
+        )
+        tick(c)
+        after = c.get(SCHED).json()
+        assert after["last_outcome"] == "triggered"
+        assert after["last_task_id"] != tid
+
+
+def test_blocker2_expired_task_and_session_handoff(tmp_path, monkeypatch):
+    base = {
+        "enabled": True,
+        "timezone": "UTC",
+        "start_time": "02:00",
+        "end_time": "08:00",
+        "weekdays": [1, 2, 3, 4, 5, 6, 7],
+    }
+
+    # Mock expired manual task hands off to daily window cleanly.
+    clock = make_clock(monkeypatch, datetime(2026, 12, 22, 1, 50, tzinfo=UTC))
+    with client(subdir(tmp_path, "mock-task")) as c:
+        manual = send(c, TASK, {"account_id": "mock"})
+        with c.app.state.db.transaction(True) as store:
+            t = store.get(Task, manual["id"])
+            t.deadline = datetime(2026, 12, 22, 2, 0, tzinfo=UTC)
+            t.status = "waiting"
+            t.next_attempt_at = datetime(2026, 12, 22, 2, 5, tzinfo=UTC)
+            store.save(t, True)
+        send(c, SCHED, base, method="PUT")
+        clock[0] = datetime(2026, 12, 22, 2, 0, 1, tzinfo=UTC)
+        tick(c)  # times out manual task without skipped_busy
+        assert c.get(f"{TASK}/{manual['id']}").json()["status"] == "timed_out"
+        assert c.get(SCHED).json()["last_outcome"] is None
+        tick(c)  # triggers daily window!
+        view = c.get(SCHED).json()
+        assert view["last_outcome"] == "triggered"
+        assert view["last_task_id"] != manual["id"]
+
+    # Mock expired Pilot session hands off to daily window cleanly.
+    clock[0] = datetime(2026, 12, 22, 1, 50, tzinfo=UTC)
+    with client(subdir(tmp_path, "mock-sess")) as c:
+        send(c, TASK, {"account_id": "mock"})
+        tick(c)
+        sess = c.get("/api/v1/dashboard").json()["session"]
+        assert sess is not None
+        with c.app.state.db.transaction(True) as store:
+            s = store.get(Session, sess["id"])
+            s.stop_at = datetime(2026, 12, 22, 2, 0, tzinfo=UTC)
+            s.claim_by = None
+            store.save(s, True)
+        send(c, SCHED, base, method="PUT")
+        clock[0] = datetime(2026, 12, 22, 2, 0, 1, tzinfo=UTC)
+        tick(c)  # releases expired session without skipped_busy
+        assert c.get(f"/api/v1/sessions/{sess['id']}").json()["status"] == "released"
+        assert c.get(SCHED).json()["last_outcome"] is None
+        tick(c)  # triggers daily window!
+        assert c.get(SCHED).json()["last_outcome"] == "triggered"
+
+    # Colab live: expired manual task and releasing Pilot session do not mark skipped_busy.
+    fake_live_google(monkeypatch, balance=100.0)
+    clock[0] = datetime(2026, 12, 22, 1, 50, tzinfo=UTC)
+    with live_alloc_client(subdir(tmp_path, "live-task"), monkeypatch) as c:
+        acct = authorize(c)
+        manual = send(c, TASK, {"account_id": acct})
+        with c.app.state.db.transaction(True) as store:
+            t = store.get(Task, manual["id"])
+            t.deadline = datetime(2026, 12, 22, 2, 0, tzinfo=UTC)
+            t.status = "waiting"
+            t.next_attempt_at = datetime(2026, 12, 22, 2, 5, tzinfo=UTC)
+            store.save(t, True)
+        send(c, SCHED, base, method="PUT")
+        clock[0] = datetime(2026, 12, 22, 2, 0, 1, tzinfo=UTC)
+        asyncio.run(c.app.state.bot.access.runtime.tick())
+        assert c.get(f"{TASK}/{manual['id']}").json()["status"] == "timed_out"
+        assert c.get(SCHED).json()["last_outcome"] is None
+
+    clock[0] = datetime(2026, 12, 22, 2, 0, 1, tzinfo=UTC)
+    with live_alloc_client(subdir(tmp_path, "live-rel"), monkeypatch) as c:
+        acct = authorize(c)
+        with c.app.state.db.transaction(True) as store:
+            store.save(
+                colab_runtime.OwnedEndpoint(
+                    id="s-rel",
+                    account_id=acct,
+                    endpoint="ep-rel",
+                    task_id="t-rel",
+                    release_retry_at=datetime(2026, 12, 22, 2, 5, tzinfo=UTC),
+                )
+            )
+            store.save(
+                Session(
+                    id="s-rel",
+                    account_id=acct,
+                    task_id="t-rel",
+                    ownership="pilot",
+                    status="releasing",
+                    gpu="T4",
+                    region=None,
+                    metrics=colab_runtime.empty_metrics(),
+                    rate=colab_runtime.unavailable_rate(),
+                    estimated_cu=0,
+                    started_at=datetime(2026, 12, 22, 1, 0, tzinfo=UTC),
+                    uptime_seconds=3600,
+                    claim_by=None,
+                    stop_at=datetime(2026, 12, 22, 2, 0, tzinfo=UTC),
+                    ended_at=None,
+                    watchdog="unavailable",
+                    access="unavailable",
+                ),
+                True,
+            )
+        send(c, SCHED, base, method="PUT")
+        asyncio.run(c.app.state.bot.access.runtime.tick())
+        assert c.get(SCHED).json()["last_outcome"] is None
+
+
+def test_blocker3_deleted_template_never_locks_disable(tmp_path, monkeypatch):
+    monkeypatch.delenv("PILOT_BOT_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("PILOT_BOT_TOKEN", "123:fake")
+    monkeypatch.setenv("PILOT_TELEGRAM_USER_ID", "123")
+    monkeypatch.setenv("PILOT_TIMEZONE", "Asia/Taipei")
+
+    with client(subdir(tmp_path, "mock")) as c:
+        send(c, "/api/v1/telegram", {"enabled": True}, method="PUT")
+        tpl = send(
+            c,
+            "/api/v1/templates",
+            {"name": "temp", "kind": "clean", "parameters": {}},
+        )
+        base = {
+            "timezone": "America/New_York",
+            "start_time": "02:00",
+            "end_time": "08:00",
+            "weekdays": [1, 2, 3, 4, 5, 6, 7],
+            "template_id": tpl["id"],
+        }
+        send(c, SCHED, {**base, "enabled": True}, method="PUT")
+        send(c, f"/api/v1/templates/{tpl['id']}", method="DELETE")
+
+        # Re-enabling or supplying a different missing template is still rejected with 404.
+        send(c, SCHED, {**base, "enabled": True}, status=404, method="PUT")
+        send(
+            c,
+            SCHED,
+            {**base, "enabled": False, "template_id": "other-missing"},
+            status=404,
+            method="PUT",
+        )
+        # Disabling with old deleted template_id heals it to None.
+        off = send(c, SCHED, {**base, "enabled": False}, method="PUT")
+        assert off["enabled"] is False
+        assert off["template_id"] is None
+
+        # Telegram /daily off, daily_toggle:off, and /daily 02:00–08:00 (en-dash) also succeed and keep TZ!
+        tpl2 = send(
+            c,
+            "/api/v1/templates",
+            {"name": "temp2", "kind": "clean", "parameters": {}},
+        )
+        send(
+            c,
+            SCHED,
+            {**base, "enabled": True, "template_id": tpl2["id"]},
+            method="PUT",
+        )
+        send(c, f"/api/v1/templates/{tpl2['id']}", method="DELETE")
+        bot = c.app.state.bot
+        text, _ = bot.process(message(1, "/daily off"))
+        assert "已关闭" in text
+        assert c.get(SCHED).json()["template_id"] is None
+
+        send(
+            c,
+            SCHED,
+            {
+                **base,
+                "enabled": True,
+                "template_id": None,
+                "policy": Policy(priority=[{"gpu": "G4"}]).model_dump(mode="json"),
+            },
+            method="PUT",
+        )
+        text, _ = bot.process(message(2, "/daily 02:00–08:00 g4"))
+        assert "已开启" in text and "America/New_York" in text
+        assert c.get(SCHED).json()["timezone"] == "America/New_York"
+
+    # Read-only Colab mode with dangling template_id in DB can still close via Telegram.
+    key_file = tmp_path / "ro-dangling.key"
+    key_file.write_bytes(Fernet.generate_key())
+    monkeypatch.setenv("PILOT_KEY_FILE", str(key_file))
+    monkeypatch.delenv("PILOT_COLAB_ALLOW_ALLOCATE", raising=False)
+    fake_google(monkeypatch)
+    with TestClient(
+        create_app(
+            TOKEN,
+            mode="colab",
+            data_dir=subdir(tmp_path, "ro-dangling"),
+            run_worker=False,
+        ),
+        headers={"Authorization": "Bearer " + TOKEN},
+    ) as c:
+        send(c, "/api/v1/telegram", {"enabled": True}, method="PUT")
+        with c.app.state.db.transaction(True) as store:
+            store.save(
+                auto_schedule.AutoScheduleState(
+                    enabled=True,
+                    timezone="UTC",
+                    start_time="02:00",
+                    end_time="08:00",
+                    template_id="deleted-tpl",
+                )
+            )
+        text, _ = c.app.state.bot.process(message(1, "", callback="daily_toggle:off"))
+        assert "已关闭" in text
+        after = c.get(SCHED).json()
+        assert after["enabled"] is False
+        assert after["template_id"] is None
+
+
+def test_nonblockers_logout_race_low_balance_dedup_and_429_floor(tmp_path, monkeypatch):
+    clock = make_clock(monkeypatch, datetime(2026, 12, 22, 2, 10, tzinfo=UTC))
+    base = {
+        "enabled": True,
+        "timezone": "UTC",
+        "start_time": "02:00",
+        "end_time": "04:00",
+        "weekdays": [1, 2, 3, 4, 5, 6, 7],
+    }
+
+    # NB-2: logout during access.read() skips with skipped_no_account, zero tasks created.
+    fake_live_google(monkeypatch, balance=100.0)
+    with live_alloc_client(subdir(tmp_path, "logout-race"), monkeypatch) as c:
+        acct = authorize(c)
+        send(c, SCHED, base, method="PUT")
+        orig_read = c.app.state.bot.access.read
+
+        def logout_mid_read():
+            res = orig_read()
+            with c.app.state.db.transaction(True) as store:
+                store.sql("DELETE FROM records WHERE kind='Vault' AND id=:id", id=acct)
+            return res
+
+        monkeypatch.setattr(c.app.state.bot.access, "read", logout_mid_read)
+        asyncio.run(c.app.state.bot.access.runtime.tick())
+        assert c.get(SCHED).json()["last_outcome"] == "skipped_no_account"
+        assert c.get("/api/v1/dashboard").json()["task"] is None
+
+    # NB-4: low balance emits account.low_balance once (deduped via access.alert).
+    fake_live_google(monkeypatch, balance=10.0)
+    with live_alloc_client(subdir(tmp_path, "low-bal"), monkeypatch) as c:
+        authorize(c)
+        send(c, SCHED, base, method="PUT")
+        asyncio.run(c.app.state.bot.access.runtime.tick())
+        assert c.get(SCHED).json()["last_outcome"] == "skipped_blocked"
+        assert count_events(c, "account.low_balance") == 1
+
+    # NB-3: short Retry-After (2s) on 429 still enforces 60-second backoff floor.
+    fake_live_google(monkeypatch, balance=100.0)
+    with live_alloc_client(subdir(tmp_path, "short-429"), monkeypatch) as c:
+        acct = authorize(c)
+        send(c, SCHED, base, method="PUT")
+        with c.app.state.db.transaction(True) as store:
+            store.defer(acct, 2)
+        asyncio.run(c.app.state.bot.access.runtime.tick())
+        with c.app.state.db.transaction() as store:
+            st = auto_schedule.load(store)
+            assert st.last_outcome == "skipped_error"
+            assert st.next_check_at == clock[0] + timedelta(seconds=60)

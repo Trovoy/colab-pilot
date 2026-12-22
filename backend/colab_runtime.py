@@ -668,10 +668,17 @@ class ColabRuntime:
             at = now()
             session = store.active(Session)
             if session:
-                auto_schedule.mark_busy_if_pending(store, at)
                 owned = store.get(OwnedEndpoint, session.id, False)
                 if not owned or session.ownership != "pilot":
+                    auto_schedule.mark_busy_if_pending(store, at)
                     return ("none", None)
+                expiring = (
+                    session.status == "releasing"
+                    or (session.stop_at is not None and session.stop_at <= at)
+                    or (session.claim_by is not None and session.claim_by <= at)
+                )
+                if not expiring:
+                    auto_schedule.mark_busy_if_pending(store, at)
                 return ("session", (session, owned))
             task = store.active(Task)
             if not task:
@@ -702,7 +709,9 @@ class ColabRuntime:
                         "skipped_error",
                         at=at,
                         error="rate_limited",
-                        retry_at=until,
+                        retry_at=max(
+                            until, add(at, auto_schedule.TRANSIENT_BACKOFF_SECONDS)
+                        ),
                         consume_window=False,
                     )
                     return ("none", None)
@@ -722,8 +731,8 @@ class ColabRuntime:
                 sched.next_check_at = add(at, 30)
                 store.save(sched)
                 return ("auto_schedule", (window, vault_id))
-            auto_schedule.mark_busy_if_pending(store, at)
             if task.status == "reconciling":
+                auto_schedule.mark_busy_if_pending(store, at)
                 if store.retry_at(task.account_id) or (
                     task.next_attempt_at and task.next_attempt_at > at
                 ):
@@ -732,6 +741,7 @@ class ColabRuntime:
                 store.save(task, True)
                 return ("reconcile", task)
             if task.status == "requesting":
+                auto_schedule.mark_busy_if_pending(store, at)
                 pending = store.get(PendingHardware, attempt_id(task), False)
                 if pending:
                     if pending.retry_at and pending.retry_at > at:
@@ -745,6 +755,7 @@ class ColabRuntime:
             if task.deadline <= at:
                 finish(store, task, "timed_out", "timeout")
                 return ("none", None)
+            auto_schedule.mark_busy_if_pending(store, at)
             if task.status == "paused" or (
                 task.next_attempt_at and task.next_attempt_at > at
             ):
@@ -1359,24 +1370,23 @@ class ColabRuntime:
                 sched = auto_schedule.load(store)
                 if not sched.enabled or sched.last_window_key == window.key:
                     return
-                retry_until = (
-                    (
-                        store.retry_at(vault_id)
-                        or add(now(), auto_schedule.TRANSIENT_BACKOFF_SECONDS)
-                    )
-                    if exc.code == "rate_limited"
-                    else None
-                )
+                at_err = now()
+                retry_until = None
+                if exc.code == "rate_limited":
+                    stored = store.retry_at(vault_id)
+                    floor = add(at_err, auto_schedule.TRANSIENT_BACKOFF_SECONDS)
+                    retry_until = max(stored, floor) if stored else floor
                 auto_schedule.record_outcome(
                     store,
                     window,
                     "skipped_error" if transient else "skipped_blocked",
-                    at=now(),
+                    at=at_err,
                     error=exc.code,
                     retry_at=retry_until,
                     consume_window=not transient,
                 )
             return
+        low_balance_alert = False
         with self.db.transaction(True) as store:
             at = now()
             sched = auto_schedule.load(store)
@@ -1401,7 +1411,10 @@ class ColabRuntime:
                     consume_window=True,
                 )
                 return
-            if not account or account.id != vault_id:
+            live_vault = store.sql(
+                "SELECT id FROM records WHERE kind='Vault' ORDER BY rowid DESC LIMIT 1"
+            ).scalar()
+            if not account or account.id != vault_id or live_vault != vault_id:
                 auto_schedule.record_outcome(
                     store,
                     window,
@@ -1418,7 +1431,9 @@ class ColabRuntime:
                     "skipped_error",
                     at=at,
                     error="rate_limited",
-                    retry_at=until,
+                    retry_at=max(
+                        until, add(at, auto_schedule.TRANSIENT_BACKOFF_SECONDS)
+                    ),
                     consume_window=False,
                 )
                 return
@@ -1461,8 +1476,7 @@ class ColabRuntime:
             )
             if not report.allowed:
                 code = report.blockers[0]
-                if "low_balance" in report.blockers:
-                    store.emit("account.low_balance", account.id)
+                low_balance_alert = "low_balance" in report.blockers
                 transient = code in auto_schedule.TRANSIENT_ERRORS
                 outcome = (
                     "skipped_busy"
@@ -1479,32 +1493,34 @@ class ColabRuntime:
                     error=code,
                     consume_window=not transient,
                 )
-                return
-            policy.max_wait_seconds = ceil((window.end - at).total_seconds())
-            task = Task(
-                id=uuid4().hex,
-                account_id=account.id,
-                policy=policy,
-                template_id=sched.template_id,
-                status="queued",
-                created_at=at,
-                deadline=window.end,
-                next_attempt_at=at,
-                attempts=0,
-                current_gpu=None,
-                session_id=None,
-                error=None,
-                finished_at=None,
-            )
-            created = store.transition(task, "task.started", True, "auto_schedule")
-            auto_schedule.record_outcome(
-                store,
-                window,
-                "triggered",
-                at=at,
-                task_id=created.id,
-                consume_window=True,
-            )
+            else:
+                policy.max_wait_seconds = ceil((window.end - at).total_seconds())
+                task = Task(
+                    id=uuid4().hex,
+                    account_id=account.id,
+                    policy=policy,
+                    template_id=sched.template_id,
+                    status="queued",
+                    created_at=at,
+                    deadline=window.end,
+                    next_attempt_at=at,
+                    attempts=0,
+                    current_gpu=None,
+                    session_id=None,
+                    error=None,
+                    finished_at=None,
+                )
+                created = store.transition(task, "task.started", True, "auto_schedule")
+                auto_schedule.record_outcome(
+                    store,
+                    window,
+                    "triggered",
+                    at=at,
+                    task_id=created.id,
+                    consume_window=True,
+                )
+        if low_balance_alert:
+            self.access.alert(account.id, "account.low_balance", True)
 
     async def tick(self):
         kind, payload = await asyncio.to_thread(self._reserve)

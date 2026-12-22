@@ -305,6 +305,19 @@ def format_daily_summary(view):
     return base
 
 
+def _valid_template_id(store, template_id):
+    if template_id is None:
+        return None
+    tpl = store.get(Template, template_id, False)
+    if not tpl:
+        return None
+    try:
+        deployments.validate(tpl)
+    except Problem:
+        return None
+    return template_id
+
+
 def handle_daily(store, action, arg, target, *, allow_enable=True):
     at = now()
     current = auto_schedule.load(store)
@@ -312,6 +325,7 @@ def handle_daily(store, action, arg, target, *, allow_enable=True):
         return format_daily_card(
             auto_schedule.view(current, at), allow_enable=allow_enable
         )
+    template_id = _valid_template_id(store, current.template_id)
     if action == "daily_toggle":
         if target not in ("on", "off"):
             return f"⚠️ {html.escape(zh_error('invalid_request'))}", None
@@ -322,7 +336,7 @@ def handle_daily(store, action, arg, target, *, allow_enable=True):
             end_time=current.end_time,
             weekdays=current.weekdays,
             policy=current.policy.model_copy(deep=True) if current.policy else None,
-            template_id=current.template_id,
+            template_id=template_id,
         )
     else:
         low = arg.strip().lower()
@@ -334,11 +348,11 @@ def handle_daily(store, action, arg, target, *, allow_enable=True):
                 end_time=current.end_time,
                 weekdays=current.weekdays,
                 policy=current.policy.model_copy(deep=True) if current.policy else None,
-                template_id=current.template_id,
+                template_id=template_id,
             )
         else:
             match = re.fullmatch(
-                r"([0-9]{1,2}):([0-9]{2})\s*[-~～]\s*([0-9]{1,2}):([0-9]{2})(?:\s+([a-z0-9]+))?",
+                r"([0-9]{1,2}):([0-9]{2})\s*[-~～–—]\s*([0-9]{1,2}):([0-9]{2})(?:\s+([a-z0-9]+))?",
                 low,
             )
             if not match:
@@ -362,12 +376,14 @@ def handle_daily(store, action, arg, target, *, allow_enable=True):
                 return f"⚠️ {html.escape(DAILY_USAGE)}", None
             data = AutoScheduleInput(
                 enabled=True,
-                timezone=configured_timezone_name(),
+                timezone=current.timezone
+                if current.updated_at is not None
+                else configured_timezone_name(),
                 start_time=f"{sh:02d}:{sm:02d}",
                 end_time=f"{eh:02d}:{em:02d}",
                 weekdays=current.weekdays,
                 policy=policy,
-                template_id=current.template_id,
+                template_id=template_id,
             )
     try:
         updated = auto_schedule.save_input(
@@ -640,7 +656,7 @@ def mock_command(store, action, arg, target):
     if action == "status":
         daily_view = auto_schedule.view(auto_schedule.load(store), now())
         return (
-            f"Task: {task.status if task else '-'} | Session: {session.status if session else '-'} | Daily: {format_daily_summary(daily_view)}",
+            f"Task: {task.status if task else '-'} | Session: {session.status if session else '-'} | Daily: {html.escape(format_daily_summary(daily_view))}",
             buttons(session),
         )
     if action == "balance":
@@ -825,7 +841,7 @@ class TelegramService:
                 with self.db.transaction() as store:
                     daily_view = auto_schedule.view(auto_schedule.load(store), now())
                 return (
-                    f"[Colab] 余额：{account.balance_cu} CU | 消耗速率：{account.rate.cu_per_hour} CU/h | 运行中实例：{account.assignment_count} | 每日开抢：{format_daily_summary(daily_view)}",
+                    f"[Colab] 余额：{account.balance_cu} CU | 消耗速率：{account.rate.cu_per_hour} CU/h | 运行中实例：{account.assignment_count} | 每日开抢：{html.escape(format_daily_summary(daily_view))}",
                     None,
                 )
             except Problem as e:

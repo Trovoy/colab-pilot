@@ -4923,8 +4923,8 @@
                   "$ref": "#/components/schemas/AutoSchedule"
                 },
                 "example": {
-                  "enabled": false,
-                  "timezone": "UTC",
+                  "enabled": true,
+                  "timezone": "Asia/Taipei",
                   "start_time": "02:00",
                   "end_time": "08:00",
                   "weekdays": [
@@ -4949,7 +4949,7 @@
                   "last_checked_at": null,
                   "last_outcome": null,
                   "last_error": null,
-                  "updated_at": null
+                  "updated_at": "2026-01-01T00:00:00Z"
                 }
               }
             }

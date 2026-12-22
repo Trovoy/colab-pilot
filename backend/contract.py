@@ -184,8 +184,8 @@ def route(method, path, out, body=None, page=False, filters=None):
         example["events"] = m.notifications()
     if out == m.AutoSchedule:
         example.update(
-            enabled=False,
-            timezone="UTC",
+            enabled=method == "put",
+            timezone="Asia/Taipei" if method == "put" else "UTC",
             start_time="02:00",
             end_time="08:00",
             weekdays=[1, 2, 3, 4, 5, 6, 7],
@@ -202,7 +202,7 @@ def route(method, path, out, body=None, page=False, filters=None):
             last_checked_at=None,
             last_outcome=None,
             last_error=None,
-            updated_at=None,
+            updated_at="2026-01-01T00:00:00Z" if method == "put" else None,
         )
     if out == m.Deployment and not page:
         example["stages"] = [

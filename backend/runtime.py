@@ -243,12 +243,13 @@ def reserve(db):
         at = now()
         session = snapshot(store.active(Session), at)
         if session:
-            auto_schedule.mark_busy_if_pending(store, at)
             if session.ownership != "pilot" or session.account_id != "mock":
+                auto_schedule.mark_busy_if_pending(store, at)
                 return
             if session.stop_at <= at or (session.claim_by and session.claim_by <= at):
                 release(store, session)
                 return
+            auto_schedule.mark_busy_if_pending(store, at)
             current = deployments.running(store, session.id)
             if current:
                 result = deployments.advance(store, session, current)
@@ -332,10 +333,11 @@ def reserve(db):
                 consume_window=True,
             )
             return
-        auto_schedule.mark_busy_if_pending(store, at)
         if task.status == "reconciling":
+            auto_schedule.mark_busy_if_pending(store, at)
             return
         if task.status == "requesting":
+            auto_schedule.mark_busy_if_pending(store, at)
             task.status = "reconciling"
             task.error = "allocation_uncertain"
             record_result(store, task)
@@ -344,6 +346,7 @@ def reserve(db):
         if task.deadline <= at:
             finish(store, task, "timed_out", "timeout")
             return
+        auto_schedule.mark_busy_if_pending(store, at)
         if task.status == "paused" or (
             task.next_attempt_at and task.next_attempt_at > at
         ):
