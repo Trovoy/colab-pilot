@@ -16,6 +16,8 @@ from aiogram.types import (
     ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
 )
 from aiogram.utils.token import validate_token
 from pydantic import BaseModel, Field, ValidationError
@@ -594,6 +596,40 @@ def buttons(session, *, allow_deploy=True):
     )
 
 
+QUICK_KEYBOARD_ACTIONS = {
+    "📊 状态": ("status", ""),
+    "💰 余额": ("balance", ""),
+    "🗓 每日开抢": ("daily", ""),
+    "⚡ 自动抢卡": ("auto", ""),
+    "🎯 抢 G4": ("g4", ""),
+    "🔥 抢 H100": ("h100", ""),
+    "💎 抢 A100": ("a100", ""),
+    "🛑 取消排队": ("cancel", ""),
+    "⏹ 释放实例": ("stop", ""),
+    "⏱ 延长10分": ("extend", "10"),
+    "📖 帮助": ("help", ""),
+}
+
+LIVE_KEYBOARD_ROWS = (
+    ("📊 状态", "💰 余额", "🗓 每日开抢"),
+    ("⚡ 自动抢卡", "🎯 抢 G4", "🔥 抢 H100"),
+    ("💎 抢 A100", "🛑 取消排队", "⏹ 释放实例"),
+    ("⏱ 延长10分", "📖 帮助"),
+)
+
+READONLY_KEYBOARD_ROWS = (("📊 状态", "💰 余额", "📖 帮助"),)
+
+
+def quick_keyboard(*, allow_allocate=True):
+    rows = LIVE_KEYBOARD_ROWS if allow_allocate else READONLY_KEYBOARD_ROWS
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=label) for label in row] for row in rows],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="点击快捷按钮或输入指令（如 /auto 23:00）",
+    )
+
+
 def parse(update, user):
     if not user:
         return None
@@ -643,6 +679,9 @@ def parse(update, user):
             return None
         return action, "", target
     text = (msg.text or "").strip()
+    if text in QUICK_KEYBOARD_ACTIONS:
+        action, arg = QUICK_KEYBOARD_ACTIONS[text]
+        return action, arg, None
     if not text.startswith("/"):
         parent = msg.reply_to_message
         if (
@@ -1083,6 +1122,11 @@ class TelegramService:
         except (TelegramAPIError, TimeoutError):
             pass
 
+    def reply_keyboard(self):
+        return quick_keyboard(
+            allow_allocate=not self.access or bool(self.access.allow_allocate)
+        )
+
     async def respond(self, bot, update, result, pending):
         temporary = isinstance(result, WaitUpdated)
         if update.callback_query:
@@ -1092,9 +1136,35 @@ class TelegramService:
                 )
                 return
             await bot.answer_callback_query(update.callback_query.id)
-        sent = await bot.send_message(
-            self.user, result[0], reply_markup=result[1], parse_mode="HTML"
+        markup = (
+            result[1] if result[1] is not None or temporary else self.reply_keyboard()
         )
+        sent = await bot.send_message(
+            self.user, result[0], reply_markup=markup, parse_mode="HTML"
+        )
+        if (
+            not temporary
+            and not update.callback_query
+            and update.message
+            and isinstance(result[1], InlineKeyboardMarkup)
+        ):
+            text = (update.message.text or "").strip()
+            action = (
+                QUICK_KEYBOARD_ACTIONS[text][0]
+                if text in QUICK_KEYBOARD_ACTIONS
+                else (
+                    text[1:].partition(" ")[0].split("@")[0].lower()
+                    if text.startswith("/")
+                    else None
+                )
+            )
+            if action in ("start", "help"):
+                await bot.send_message(
+                    self.user,
+                    "⌨️ 底部快捷键盘已就绪",
+                    reply_markup=self.reply_keyboard(),
+                    parse_mode="HTML",
+                )
         if temporary:
             msg = update.message
             ids = [msg.message_id, sent.message_id]
