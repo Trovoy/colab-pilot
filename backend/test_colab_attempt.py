@@ -14,10 +14,13 @@ from scheduler import Rejected
 
 
 class _FakeAssignTransport:
-    def __init__(self, post_status=200, post_body=None, post_exc=None):
+    def __init__(
+        self, post_status=200, post_body=None, post_exc=None, post_headers=None
+    ):
         self.post_status = post_status
         self.post_body = post_body
         self.post_exc = post_exc
+        self.post_headers = post_headers or {}
 
     def request(self, method, url, **kwargs):
         parsed = urlsplit(url)
@@ -41,6 +44,7 @@ class _FakeAssignTransport:
         response = requests.Response()
         response.status_code = self.post_status
         response.reason = "Error" if self.post_status >= 400 else "OK"
+        response.headers.update(self.post_headers)
         response.request = requests.Request(method, url).prepare()
         body = (
             self.post_body
@@ -223,26 +227,28 @@ def test_live_capacity_exhausted_skips_reconciling_and_populates_heatmap(
         assert sum(item["requests"] for item in heatmap["items"]) == 1
 
 
-def test_deeply_nested_json_error_body_falls_back_safely():
-    deep_body = "[" * 2000 + "]" * 2000
-    rate_resp = requests.Response()
-    rate_resp.status_code = 429
-    rate_resp.headers["Retry-After"] = "600"
-    rate_exc = client.ColabRequestError(
-        "rate", request=None, response=rate_resp, response_body=deep_body
-    )
-    mapped_429 = classify(rate_exc, submitted=True)
-    assert isinstance(mapped_429, Rejected)
-    assert mapped_429.code == ErrorCode.RATE_LIMITED
-    assert mapped_429.retry_after == 600
+def test_deeply_nested_json_error_body_falls_back_safely(monkeypatch):
+    from types import SimpleNamespace
 
-    gw_resp = requests.Response()
-    gw_resp.status_code = 503
-    gw_exc = client.ColabRequestError(
-        "gw", request=None, response=gw_resp, response_body=deep_body
-    )
-    assert isinstance(classify(gw_exc, submitted=True), OSError)
+    import colab_attempt
 
-    attempt_503 = _attempt(_FakeAssignTransport(post_status=503, post_body=deep_body))
+    def boom(_text):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(colab_attempt, "json", SimpleNamespace(loads=boom))
+
+    attempt_429 = _attempt(
+        _FakeAssignTransport(
+            post_status=429,
+            post_body="{}",
+            post_headers={"Retry-After": "600"},
+        )
+    )
+    with pytest.raises(Rejected) as exc:
+        asyncio.run(attempt_429.allocate(Gpu.G4))
+    assert exc.value.code == ErrorCode.RATE_LIMITED
+    assert exc.value.retry_after == 600
+
+    attempt_503 = _attempt(_FakeAssignTransport(post_status=503, post_body="{}"))
     with pytest.raises(OSError):
         asyncio.run(attempt_503.allocate(Gpu.G4))
