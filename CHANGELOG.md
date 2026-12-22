@@ -3,6 +3,19 @@
 All notable changes to Colab Pilot are documented in this file.
 For HTTP/WebSocket API contract changes, see [contracts/CHANGELOG.md](contracts/CHANGELOG.md).
 
+## v0.9.0 (2026-12-22)
+
+### Added ([PR #3](https://github.com/Trovoy/colab-pilot/pull/3))
+
+- **Opt-in daily scheduled time-window auto-grab** (default `enabled: false`):
+  - Supports IANA timezones, overnight windows (`end_time < start_time`), ISO weekday filtering (`1..7`), and DST-safe local-to-UTC window resolution.
+  - Enforces per-window idempotent deduplication persisted across cancellations, releases, restarts, and in-window schedule edits; aligns created task deadlines to `window_end`; handles smooth handoff when an expiring task/session completes; auto-disables on dangling deleted templates; backs off 60s on `429` throttling; and deduplicates low-balance alerts.
+- **Schedule API & WebSocket event (`v0.9.0`)**: Added `GET /api/v1/scheduler/schedule`, `PUT /api/v1/scheduler/schedule` (editable while a task or session is active; requires `Idempotency-Key`), `AutoScheduleOutcome` enum, and WebSocket event `auto_schedule.updated` (`resource_id: null`). Enabling in read-only Colab mode (`PILOT_COLAB_ALLOW_ALLOCATE=false`) returns `501 unsupported`.
+- **Telegram `/daily` controls**: Added `/daily`, `/daily HH:MM-HH:MM [auto|t4|l4|g4|h100|a100]`, `/daily on`, `/daily off`, inline toggle buttons, and `/status` schedule summary. Read-only mode permits inspecting status and turning daily scheduling off.
+- **Contracts & frontend integration docs**: Updated `contracts/` and `docs/frontend-integration.md` to `v0.9.0` (`frontend/` UI remains unchanged in this PR).
+
+> **Verification**: 127 backend automated tests pass (`-W error`) and Ruff checks pass locally.
+
 ## v0.8.0 (2026-12-21)
 
 ### Security, Billing Protection & Deployment Hardening ([PR #2](https://github.com/Trovoy/colab-pilot/pull/2))

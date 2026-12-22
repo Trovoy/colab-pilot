@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0"></a>
   <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB.svg" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/React-19-61DAFB.svg" alt="React 19">
-  <img src="https://img.shields.io/badge/Contract-v0.8.0-2563EB.svg" alt="API Contract v0.8.0">
+  <img src="https://img.shields.io/badge/Contract-v0.9.0-2563EB.svg" alt="API Contract v0.9.0">
 </p>
 
 ---
@@ -26,8 +26,8 @@
 
 ## 核心特性
 
-- **多卡顺位自动调度**：支持 `T4 / L4 / G4 / A100 / H100` 单卡或拖拽多卡优先级轮询、并发写入单槽保护、分配后实际显存核验（A100 默认 `80000 MiB` 门槛，Telegram `/a100` 同步继承）、退避抖动与账号限流冷却（尊重服务端 `Retry-After` 并在缺失时兜底冷却）、暂停/恢复/取消、超时与取消状态核对（reconciling）、持久化释放重试与重启恢复。
-- **Telegram 私聊远程操控**：严格绑定单个白名单私聊用户 ID，支持查看状态与余额、发起全系 GPU 抢卡（`/t4` `/l4` `/g4` `/h100` `/a100` `/auto`，支持如 `/a100 6h`、`/auto 08:00`）、动态调整排队截止时间（`/wait`）、实时进度卡片、一键接管（Claim）、延长时长、停止实例及 12 项细粒度事件与看门狗异常通知。
+- **多卡顺位与定时时间窗自动调度**：支持 `T4 / L4 / G4 / A100 / H100` 单卡或拖拽多卡优先级轮询、并发写入单槽保护、分配后实际显存核验（A100 默认 `80000 MiB` 门槛，Telegram `/a100` 同步继承）、退避抖动与账号限流冷却（尊重服务端 `Retry-After` 并在缺失时兜底冷却）、暂停/恢复/取消、超时与取消状态核对（reconciling）、持久化释放重试与重启恢复；内置可选「每日定时时间窗自动抢卡」（默认关闭，支持 IANA 时区、跨零点窗口、按星期筛选、DST 夏令时安全折算与每窗口幂等去重）。
+- **Telegram 私聊远程操控**：严格绑定单个白名单私聊用户 ID，支持查看状态与余额、发起全系 GPU 抢卡（`/t4` `/l4` `/g4` `/h100` `/a100` `/auto`，支持如 `/a100 6h`、`/auto 08:00`）、配置每日定时时间窗（`/daily`）、动态调整排队截止时间（`/wait`）、实时进度卡片、一键接管（Claim）、延长时长、停止实例及 12 项细粒度事件与看门狗异常通知。
 - **多重止损、计费保护与所有权隔离**：严格区分 Pilot 自有实例（`ownership=pilot`）与外部实例（只读不误停）；SQLite `SAVEPOINT` 隔离自动部署异常防回滚已付费归属；延长运行（`extend`）采用单调余额差 + 费率积分双口径核算；支持无人认领自动释放、最长运行时间、余额保护阈值、部署失败释放、持久化释放重试，以及带文件锁防重与每 15s 自动重试的 Watchdog 尽力保护。
 - **现代化 Web 管理面板（10 个页面）**：React 19 + TypeScript + Tailwind CSS v4，支持深浅双主题、iOS/移动端 PWA 适配、WebSocket 实时事件同步、全屏登录门禁（Operator Token、HttpOnly 会话 Cookie 与强制 UV / 防重放的 WebAuthn Passkey，含登录限流与非 Bearer 写请求 `Origin`/`Sec-Fetch-Site` 校验）。
 - **7×24 成功率热力图与数据分析**：按单次尝试（成功 vs `capacity_exhausted`）统计各时段各型号 GPU 抢卡成功率，排除网络/限流/授权噪音，自动匹配浏览器 IANA 时区，支持按 GPU 筛选与多色分档显示。
@@ -174,12 +174,13 @@ Bot 仅响应绑定的**单个私聊用户 ID**，无需配置 Webhook（内置�
 | `/status` · `/balance` | 查看余额、当前速率、排队任务与运行实例状态 |
 | `/auto` · `/t4` · `/l4` · `/g4` · `/h100` · `/a100` | 按默认顺位或指定型号发起自动抢卡 |
 | `/a100 6h` · `/auto 08:00` | 指定单次任务的排队时长或截止时刻（支持 `PILOT_TIMEZONE`） |
+| `/daily` · `/daily 01:00-07:00 a100` · `/daily on/off` | 查看、设置或开关每日定时时间窗自动抢卡（支持跨零点窗口与内联开关按钮） |
 | `/wait 3h` · `/wait 21:30` | 在排队中动态延长或修改截止时间（也可直接点进度卡片按钮） |
 | `/cancel` | 取消当前排队中的申请任务 |
 | `/extend 10` · `/stop` | 延长 Pilot 自有实例运行时长（分钟）或立即释放停机 |
 | 卡片内联按钮 | 抢卡成功后直接点击 **接管（Claim）**、**延时** 或 **停止** |
 
-> 注：只读模式（`PILOT_COLAB_ALLOW_ALLOCATE=false`）仅开放 `/help`、`/status`、`/balance`；`/deploy` 指令目前仅在 `mock` 模式可用。
+> 注：只读模式（`PILOT_COLAB_ALLOW_ALLOCATE=false`）仅开放 `/help`、`/status`、`/balance` 及 `/daily`（仅查看与 `/daily off`）；`/deploy` 指令目前仅在 `mock` 模式可用。
 
 ---
 
@@ -204,7 +205,8 @@ npm run build
 ## 已知限制与边界
 
 - **单进程单节点**：SQLite 仅支持单进程、单副本访问，切勿让多个 Worker 同时挂载同一个数据库或使用同一个 Telegram Bot Token 轮询。
-- **GPU 与显存选择**：受上游 Colab API 限制，分配前无法直接指定 A100 显存规格；若配置了最低显存阈值（如 A100 `80000 MiB`，Telegram `/a100` 默认继承），Pilot 会在分配后探测实际显存，不达标时自动释放并重试（探测前已分配实例可能产生少量 CU 消耗；目前自动化校验覆盖 118 项后端测试与 11 项前端测试，收费 A100 真实分配仍需操作者自行实测）。
+- **GPU 与显存选择**：受上游 Colab API 限制，分配前无法直接指定 A100 显存规格；若配置了最低显存阈值（如 A100 `80000 MiB`，Telegram `/a100` 默认继承），Pilot 会在分配后探测实际显存，不达标时自动释放并重试（探测前已分配实例可能产生少量 CU 消耗；目前自动化校验覆盖 127 项后端测试与 11 项前端测试，收费 A100 真实分配仍需操作者自行实测）。
+- **每日定时时间窗入口**：每日定时抢卡（`v0.9.0`）目前可通过 Telegram `/daily` 指令或 HTTP API（`GET/PUT /api/v1/scheduler/schedule`）配置，Web 界面表单待前端后续集成。
 - **看门狗与释放保护**：看门狗续期、超期释放与释放重试属于尽力保护（依赖运行时内核与远端管理 API），不能替代操作者对账单和在线实例的直接监控。
 - **账单与指标**：CU 消耗与速率为估算/采集值，**不构成精确账单**；探针硬件指标在未配置 opt-in SSH 采集时为不可用。
 - **Telegram 真实模式能力**：真实 `colab` 模式下支持查状态/余额、发起排队、`/wait`、认领、延时、停止与取消；`/deploy` 命令目前仅在 `mock` 模式开放。
