@@ -198,3 +198,50 @@ def test_help_near_120s_boundary_still_sends_keyboard_after_slow_main_reply(
             api.send_message.await_args_list[1].kwargs["reply_markup"],
             ReplyKeyboardMarkup,
         )
+
+
+def test_a100_40g_and_80g_buttons_commands_and_daily(tmp_path, monkeypatch):
+    fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        authorize(c)
+        service = _enable(c)
+
+        assert telegram_bot.parse(message(1, "💎 A100 40G+"), 123) == (
+            "a100",
+            "40g",
+            None,
+        )
+        assert telegram_bot.parse(message(2, "💎 A100 80G"), 123) == (
+            "a100",
+            "80g",
+            None,
+        )
+
+        # Quick button: A100 40G+ sets min_vram_mib=40000 and formats as A100 40G+.
+        text_40, _ = service.process(message(3, "💎 A100 40G+"))
+        assert "A100 40G+" in text_40
+        with c.app.state.db.transaction() as store:
+            task = store.active(telegram_bot.Task)
+            assert task.policy.priority[0].gpu == "A100"
+            assert task.policy.priority[0].min_vram_mib == 40000
+        service.process(message(4, "🛑 取消排队"))
+
+        # Slash command with tier + duration: /a100 40g 6h
+        text_40_6h, _ = service.process(message(5, "/a100 40g 6h"))
+        assert "A100 40G+" in text_40_6h
+        with c.app.state.db.transaction() as store:
+            task = store.active(telegram_bot.Task)
+            assert task.policy.priority[0].min_vram_mib == 40000
+            assert task.policy.max_wait_seconds == 6 * 3600
+        service.process(message(6, "🛑 取消排队"))
+
+        # Daily schedule with A100 40G+ and invalid non-A100 tier rejection.
+        daily_40, _ = service.process(message(7, "/daily 09:00-23:00 a100 40g"))
+        assert "A100 40G+" in daily_40
+        with c.app.state.db.transaction() as store:
+            saved = telegram_bot.auto_schedule.load(store)
+            assert saved.policy.priority[0].gpu == "A100"
+            assert saved.policy.priority[0].min_vram_mib == 40000
+
+        bad_daily, _ = service.process(message(8, "/daily 09:00-23:00 g4 40g"))
+        assert "用法：" in bad_daily

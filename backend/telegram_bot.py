@@ -68,6 +68,7 @@ COLAB_LIVE_COMMANDS = (
     "<b>⚡ GPU 抢卡</b>\n"
     "• /auto — 按默认顺位自动抢卡\n"
     "• /t4 · /l4 · /g4 · /h100 · /a100 — 指定单卡抢占\n"
+    "• /a100 40g · /a100 80g — 指定 A100 40G+ 或 80G 档位\n"
     "• /daily — 每日定时开抢（如 <code>/daily 02:00-08:00</code>）\n"
     "• /a100 6h · /g4 12h · /auto 08:00 — 指定排队时长或截止时刻\n"
     "• /wait 3h — 从原截止时间延长 3 小时\n"
@@ -86,13 +87,36 @@ COLAB_READONLY_COMMANDS = (
 
 GPU_COMMANDS = {gpu.value.lower(): gpu.value for gpu in Gpu}
 SCHEDULE_COMMANDS = set(GPU_COMMANDS) | {"auto"}
+A100_VRAM_TIERS = {"40g": 40000, "40gb": 40000, "80g": 80000, "80gb": 80000}
 
 
-def select_gpu(policy, action):
+def split_schedule_arg(action, arg):
+    text = (arg or "").strip()
+    if action == "a100" and text:
+        first, _, rest = text.partition(" ")
+        tier = A100_VRAM_TIERS.get(first.lower())
+        if tier is not None:
+            return tier, rest.strip()
+    return None, text
+
+
+def format_candidate(candidate):
+    if candidate.gpu == Gpu.A100:
+        if candidate.min_vram_mib >= 80000:
+            return "A100 80G"
+        if candidate.min_vram_mib > 0:
+            return "A100 40G+"
+    return candidate.gpu.value
+
+
+def select_gpu(policy, action, *, min_vram_mib=None):
     gpu = GPU_COMMANDS[action]
-    policy.priority = [
-        next((item for item in policy.priority if item.gpu == gpu), Candidate(gpu=gpu))
-    ]
+    candidate = next(
+        (item for item in policy.priority if item.gpu == gpu), Candidate(gpu=gpu)
+    )
+    if min_vram_mib is not None:
+        candidate = candidate.model_copy(update={"min_vram_mib": min_vram_mib})
+    policy.priority = [candidate]
 
 
 BOT_MENU = [
@@ -257,7 +281,7 @@ def daily_buttons(enabled, *, allow_enable=True):
 
 def _daily_targets(view):
     if view.policy and view.policy.priority:
-        return " → ".join(c.gpu.value for c in view.policy.priority)
+        return " → ".join(format_candidate(c) for c in view.policy.priority)
     return "默认顺位"
 
 
@@ -376,16 +400,21 @@ def handle_daily(store, action, arg, target, *, allow_enable=True):
             )
         else:
             match = re.fullmatch(
-                r"([0-9]{1,2}):([0-9]{2})\s*[-~～–—]\s*([0-9]{1,2}):([0-9]{2})(?:\s+([a-z0-9]+))?",
+                r"([0-9]{1,2}):([0-9]{2})\s*[-~～–—]\s*([0-9]{1,2}):([0-9]{2})(?:\s+([a-z0-9]+)(?:\s+([a-z0-9]+))?)?",
                 low,
             )
             if not match:
                 return f"⚠️ {html.escape(DAILY_USAGE)}", None
             sh, sm, eh, em = map(int, match.group(1, 2, 3, 4))
             mode_arg = match.group(5)
+            vram_arg = match.group(6)
             if not (
                 0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59
             ) or (sh, sm) == (eh, em):
+                return f"⚠️ {html.escape(DAILY_USAGE)}", None
+            if vram_arg is not None and (
+                mode_arg != "a100" or vram_arg not in A100_VRAM_TIERS
+            ):
                 return f"⚠️ {html.escape(DAILY_USAGE)}", None
             if mode_arg is None:
                 policy = (
@@ -395,7 +424,11 @@ def handle_daily(store, action, arg, target, *, allow_enable=True):
                 policy = None
             elif mode_arg in GPU_COMMANDS:
                 policy = store.settings().policy.model_copy(deep=True)
-                select_gpu(policy, mode_arg)
+                select_gpu(
+                    policy,
+                    mode_arg,
+                    min_vram_mib=A100_VRAM_TIERS.get(vram_arg),
+                )
             else:
                 return f"⚠️ {html.escape(DAILY_USAGE)}", None
             data = AutoScheduleInput(
@@ -483,7 +516,7 @@ def adjust_wait(store, action, arg, target):
 def format_task_progress(
     task: Task, prefix: str
 ) -> tuple[str, InlineKeyboardMarkup | None]:
-    targets = " → ".join(c.gpu.value for c in task.policy.priority)
+    targets = " → ".join(format_candidate(c) for c in task.policy.priority)
     header_map = {
         "succeeded": "✅ <b>Colab Pilot · 抢卡成功</b>",
         "failed": "❌ <b>Colab Pilot · 抢卡失败</b>",
@@ -603,6 +636,8 @@ QUICK_KEYBOARD_ACTIONS = {
     "⚡ 自动抢卡": ("auto", ""),
     "🎯 抢 G4": ("g4", ""),
     "🔥 抢 H100": ("h100", ""),
+    "💎 A100 40G+": ("a100", "40g"),
+    "💎 A100 80G": ("a100", "80g"),
     "💎 抢 A100": ("a100", ""),
     "🛑 取消排队": ("cancel", ""),
     "⏹ 释放实例": ("stop", ""),
@@ -613,8 +648,8 @@ QUICK_KEYBOARD_ACTIONS = {
 LIVE_KEYBOARD_ROWS = (
     ("📊 状态", "💰 余额", "🗓 每日开抢"),
     ("⚡ 自动抢卡", "🎯 抢 G4", "🔥 抢 H100"),
-    ("💎 抢 A100", "🛑 取消排队", "⏹ 释放实例"),
-    ("⏱ 延长10分", "📖 帮助"),
+    ("💎 A100 40G+", "💎 A100 80G", "🛑 取消排队"),
+    ("⏱ 延长10分", "⏹ 释放实例", "📖 帮助"),
 )
 
 READONLY_KEYBOARD_ROWS = (("📊 状态", "💰 余额", "📖 帮助"),)
@@ -721,12 +756,13 @@ def mock_command(store, action, arg, target):
     if action == "balance":
         return f"{rt.account(store).balance_cu:.3f} CU", None
     if action in SCHEDULE_COMMANDS:
-        policy = store.settings().policy
+        policy = store.settings().policy.model_copy(deep=True)
+        vram_floor, wait_arg = split_schedule_arg(action, arg)
         if action != "auto":
-            select_gpu(policy, action)
+            select_gpu(policy, action, min_vram_mib=vram_floor)
         end = None
-        if arg:
-            seconds, end = wait_value(arg, now())
+        if wait_arg:
+            seconds, end = wait_value(wait_arg, now())
             if seconds:
                 policy.max_wait_seconds = seconds
         task = rt.schedule(
@@ -861,10 +897,12 @@ class TelegramService:
                 if action in WAIT_ACTIONS:
                     return adjust_wait(store, action, arg, target)
                 if action in SCHEDULE_COMMANDS and arg:
-                    try:
-                        wait_value(arg, now())
-                    except ValueError:
-                        return wait_hint(), None
+                    _, wait_arg = split_schedule_arg(action, arg)
+                    if wait_arg:
+                        try:
+                            wait_value(wait_arg, now())
+                        except ValueError:
+                            return wait_hint(), None
             if not self.access:
                 try:
                     with store.conn.begin_nested():
@@ -971,14 +1009,15 @@ class TelegramService:
                 )
                 return card, buttons(session, allow_deploy=False)
             if action in SCHEDULE_COMMANDS:
-                seconds, end = wait_value(arg, now()) if arg else (None, None)
+                vram_floor, wait_arg = split_schedule_arg(action, arg)
+                seconds, end = wait_value(wait_arg, now()) if wait_arg else (None, None)
                 account, _ = self.access.read()
                 if not account:
                     return "🔑 <b>尚未绑定 Google 账号</b>", None
                 with self.db.transaction() as store:
-                    policy = store.settings().policy
+                    policy = store.settings().policy.model_copy(deep=True)
                 if action != "auto":
-                    select_gpu(policy, action)
+                    select_gpu(policy, action, min_vram_mib=vram_floor)
 
                 if seconds:
                     policy.max_wait_seconds = seconds
@@ -987,10 +1026,12 @@ class TelegramService:
                     Schedule(account_id=account.id, policy=policy),
                     deadline=end,
                 )
-                targets = " → ".join(c.gpu.value for c in created.policy.priority)
+                targets = " → ".join(
+                    format_candidate(c) for c in created.policy.priority
+                )
                 return (
                     f"🚀 <b>已提交抢卡任务</b>\n"
-                    f"🎯 目标：<code>{targets}</code> · 状态：{zh_state(created.status)}\n🏁 截止：{deadline_text(created)}（{configured_timezone()[1]}）",
+                    f"🎯 目标：<code>{html.escape(targets)}</code> · 状态：{zh_state(created.status)}\n🏁 截止：{deadline_text(created)}（{configured_timezone()[1]}）",
                     None,
                 )
             if action == "cancel" and task:
