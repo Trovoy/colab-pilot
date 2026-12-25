@@ -67,7 +67,10 @@ def aggregate(store, period, group, metric="tasks", zone="UTC", gpu=None):
     attempts = metric == "attempts"
     for record in store.all(AttemptRecord if attempts else Task):
         if attempts:
-            if record.status != "succeeded" and record.error != "capacity_exhausted":
+            if record.status != "succeeded" and record.error not in (
+                "capacity_exhausted",
+                "provider_unavailable",
+            ):
                 continue
             start, requested = record.started_at, record.gpu
         else:

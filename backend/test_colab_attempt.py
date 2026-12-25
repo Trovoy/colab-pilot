@@ -299,4 +299,8 @@ def test_live_http_503_reconciles_to_provider_unavailable(tmp_path, monkeypatch)
             assert task.error == "provider_unavailable"
             assert task.next_attempt_at > now()
             assert store.all(cr.ReconcileHint) == []
+        heatmap = c.get(
+            "/api/v1/analytics?group_by=weekday_hour&metric=attempts&limit=168"
+        ).json()
+        assert sum(item["requests"] for item in heatmap["items"]) == 1
         assert not state["assigned"]
