@@ -303,4 +303,23 @@ def test_live_http_503_reconciles_to_provider_unavailable(tmp_path, monkeypatch)
             "/api/v1/analytics?group_by=weekday_hour&metric=attempts&limit=168"
         ).json()
         assert sum(item["requests"] for item in heatmap["items"]) == 1
+        # A hardware-verification failure (failed + provider_unavailable) must NOT be counted.
+        with runtime.db.transaction(True) as store:
+            store.save(
+                cr.AttemptRecord(
+                    id="hw-verify-failed-attempt",
+                    task_id=task.id,
+                    number=99,
+                    gpu="A100",
+                    allocated_gpu="A100",
+                    status="failed",
+                    error="provider_unavailable",
+                    started_at=now() - timedelta(minutes=2),
+                    finished_at=now() - timedelta(minutes=1),
+                )
+            )
+        heatmap_after = c.get(
+            "/api/v1/analytics?group_by=weekday_hour&metric=attempts&limit=168"
+        ).json()
+        assert sum(item["requests"] for item in heatmap_after["items"]) == 1
         assert not state["assigned"]
