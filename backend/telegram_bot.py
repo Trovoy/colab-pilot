@@ -756,7 +756,7 @@ def mock_command(store, action, arg, target):
     if action == "balance":
         return f"{rt.account(store).balance_cu:.3f} CU", None
     if action in SCHEDULE_COMMANDS:
-        policy = store.settings().policy
+        policy = store.settings().policy.model_copy(deep=True)
         vram_floor, wait_arg = split_schedule_arg(action, arg)
         if action != "auto":
             select_gpu(policy, action, min_vram_mib=vram_floor)
@@ -1015,7 +1015,7 @@ class TelegramService:
                 if not account:
                     return "🔑 <b>尚未绑定 Google 账号</b>", None
                 with self.db.transaction() as store:
-                    policy = store.settings().policy
+                    policy = store.settings().policy.model_copy(deep=True)
                 if action != "auto":
                     select_gpu(policy, action, min_vram_mib=vram_floor)
 
@@ -1031,7 +1031,7 @@ class TelegramService:
                 )
                 return (
                     f"🚀 <b>已提交抢卡任务</b>\n"
-                    f"🎯 目标：<code>{targets}</code> · 状态：{zh_state(created.status)}\n🏁 截止：{deadline_text(created)}（{configured_timezone()[1]}）",
+                    f"🎯 目标：<code>{html.escape(targets)}</code> · 状态：{zh_state(created.status)}\n🏁 截止：{deadline_text(created)}（{configured_timezone()[1]}）",
                     None,
                 )
             if action == "cancel" and task:
