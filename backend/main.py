@@ -271,8 +271,22 @@ def create_app(token: str | None = None, *, mode=None, data_dir=None, run_worker
         @app.put("/api/v1/settings")
         def update_settings(request: Request, data: Settings):
             def update(store):
-                if store.active(Task) or store.active(Session):
-                    raise Problem()
+                active_task = store.active(Task)
+                active_session = store.active(Session)
+                if active_task or active_session:
+                    current = store.settings()
+                    only_raised_session_cu = (
+                        not active_task
+                        and active_session is not None
+                        and active_session.status == "active"
+                        and data.max_session_cu > current.max_session_cu
+                        and data.model_copy(
+                            update={"max_session_cu": current.max_session_cu}
+                        )
+                        == current
+                    )
+                    if not only_raised_session_cu:
+                        raise Problem()
                 runtime.validate(data.policy)
                 runtime.add(now(), max(data.claim_minutes, data.run_minutes) * 60)
                 store.emit("settings.updated")
