@@ -953,3 +953,63 @@ def test_extend_idempotent_replay_skips_external_read(tmp_path, monkeypatch):
                 key,
                 status=409,
             )
+
+
+def test_raise_max_session_cu_allowed_only_while_session_active(tmp_path, monkeypatch):
+    fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        access = c.app.state.bot.access
+        account_id = authorize(c)
+        base = c.get("/api/v1/settings").json()
+        policy = {"priority": [{"gpu": "T4", "min_vram_mib": 0}], "min_vram_mib": 0}
+        send(c, TASK, {"account_id": account_id, "policy": policy})
+        # Active task: raising max_session_cu is still rejected.
+        send(
+            c,
+            "/api/v1/settings",
+            {**base, "max_session_cu": base["max_session_cu"] + 50},
+            method="PUT",
+            status=409,
+        )
+        asyncio.run(access.runtime.tick())
+        sid = c.get("/api/v1/dashboard").json()["session"]["id"]
+        # Unclaimed session: raising max_session_cu is still rejected.
+        send(
+            c,
+            "/api/v1/settings",
+            {**base, "max_session_cu": base["max_session_cu"] + 50},
+            method="PUT",
+            status=409,
+        )
+        send(c, f"/api/v1/sessions/{sid}/claim")
+        # Active session: lowering or changing other fields is still rejected.
+        send(
+            c,
+            "/api/v1/settings",
+            {**base, "max_session_cu": base["max_session_cu"] - 5},
+            method="PUT",
+            status=409,
+        )
+        send(
+            c,
+            "/api/v1/settings",
+            {
+                **base,
+                "max_session_cu": base["max_session_cu"] + 50,
+                "reserve_cu": base["reserve_cu"] + 1,
+            },
+            method="PUT",
+            status=409,
+        )
+        # Active session: raising ONLY max_session_cu succeeds and allows longer extend.
+        raised = send(
+            c,
+            "/api/v1/settings",
+            {**base, "max_session_cu": 150},
+            method="PUT",
+        )
+        assert raised["max_session_cu"] == 150
+        access.cache = None
+        asyncio.run(access.runtime.tick())
+        extended = send(c, f"/api/v1/sessions/{sid}/extend", {"minutes": 90})
+        assert extended["status"] == "active"
