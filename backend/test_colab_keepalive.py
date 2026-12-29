@@ -281,8 +281,13 @@ def test_sdk_logger_redacts_proxy_token_and_recheck_aborts_on_releasing(
         logger.error(
             "failed wss://x.colab.dev/api?colab-runtime-proxy-token=super-secret-123&a=1"
         )
-    assert any("[REDACTED]" in rec.getMessage() for rec in caplog.records)
-    assert all("super-secret-123" not in rec.getMessage() for rec in caplog.records)
+        logger.error("GET /api/kernels?token=secret-query-456 HTTP/1.1")
+        logger.error("X-Colab-Runtime-Proxy-Token: secret-header-789")
+    messages = [rec.getMessage() for rec in caplog.records]
+    assert len(messages) == 3
+    assert all("[REDACTED]" in m for m in messages)
+    for leaked in ("super-secret-123", "secret-query-456", "secret-header-789"):
+        assert all(leaked not in m for m in messages)
 
     fake_live_google(monkeypatch)
     probe_calls = 0

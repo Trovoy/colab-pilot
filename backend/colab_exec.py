@@ -13,7 +13,10 @@ from pydantic import ValidationError
 import launch_plan
 from models import Kind, Metrics, StageName
 
-_TOKEN_RE = re.compile(r"(colab-runtime-proxy-token=)[^&\s]+", re.I)
+_TOKEN_RE = re.compile(
+    r"(colab-runtime-proxy-token=|[?&]token=|X-Colab-Runtime-Proxy-Token\s*:\s*)[^&\s\"'\r\n]+",
+    re.I,
+)
 
 
 class _RedactProxyTokenFilter(logging.Filter):

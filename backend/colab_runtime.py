@@ -208,6 +208,7 @@ class ColabRuntime:
         self.db = access.db
         self._lease_lock = threading.Lock()
         self._release_lock = threading.Lock()
+        self._probe_lock = threading.Lock()
         self._deploy_tasks: set[str] = set()
         self._probe_tasks: set[str] = set()
 
@@ -286,44 +287,52 @@ class ColabRuntime:
         )
 
     def _keepalive_probe_sync(self, session_id, expected_task_id):
-        if not self._lease_lock.acquire(blocking=False):
+        if not self._probe_lock.acquire(blocking=False):
             return
         try:
-            with self.db.transaction() as store:
-                if not self._can_probe(store, session_id, expected_task_id, now()):
-                    return
+            if not self._lease_lock.acquire(blocking=False):
+                return
             try:
-                executor = self._executor(session_id)
-            except Exception:  # noqa: BLE001 - transient proxy failure must never release session
-                ok, metrics = False, None
-            else:
                 with self.db.transaction() as store:
                     if not self._can_probe(store, session_id, expected_task_id, now()):
                         return
                 try:
-                    ok, metrics = colab_exec.probe_metrics(executor)
-                except Exception:  # noqa: BLE001 - transient probe failure must never release session
+                    executor = self._executor(session_id)
+                except Exception:  # noqa: BLE001 - transient proxy failure must never release session
                     ok, metrics = False, None
-            with self.db.transaction(True) as store:
-                current = store.get(Session, session_id, False)
-                fresh = store.get(OwnedEndpoint, session_id, False)
-                at = now()
-                if (
-                    not current
-                    or not fresh
-                    or fresh.task_id != expected_task_id
-                    or current.status != "active"
-                ):
-                    return
-                fresh.next_probe_at = add(
-                    at, KEEPALIVE_INTERVAL_SECONDS if ok else KEEPALIVE_RETRY_SECONDS
-                )
-                store.save(fresh)
-                if metrics is not None and current.stop_at and current.stop_at > at:
-                    current.metrics = metrics
-                    store.transition(current, "session.updated", True)
+                else:
+                    with self.db.transaction() as store:
+                        if not self._can_probe(
+                            store, session_id, expected_task_id, now()
+                        ):
+                            return
+                    try:
+                        ok, metrics = colab_exec.probe_metrics(executor)
+                    except Exception:  # noqa: BLE001 - transient probe failure must never release session
+                        ok, metrics = False, None
+                with self.db.transaction(True) as store:
+                    current = store.get(Session, session_id, False)
+                    fresh = store.get(OwnedEndpoint, session_id, False)
+                    at = now()
+                    if (
+                        not current
+                        or not fresh
+                        or fresh.task_id != expected_task_id
+                        or current.status != "active"
+                    ):
+                        return
+                    fresh.next_probe_at = add(
+                        at,
+                        KEEPALIVE_INTERVAL_SECONDS if ok else KEEPALIVE_RETRY_SECONDS,
+                    )
+                    store.save(fresh)
+                    if metrics is not None and current.stop_at and current.stop_at > at:
+                        current.metrics = metrics
+                        store.transition(current, "session.updated", True)
+            finally:
+                self._lease_lock.release()
         finally:
-            self._lease_lock.release()
+            self._probe_lock.release()
 
     def _create_deployment(
         self, store, session_id, template_id, config=None, automatic=False
@@ -420,8 +429,9 @@ class ColabRuntime:
 
         failed_reason = None
         try:
-            executor = self._executor(session_id)
-            ok = colab_exec.run_deployment_stages(executor, config, on_stage)
+            with self._probe_lock:
+                executor = self._executor(session_id)
+                ok = colab_exec.run_deployment_stages(executor, config, on_stage)
             if not ok:
                 failed_reason = "deployment_failed"
         except Exception:  # noqa: BLE001
