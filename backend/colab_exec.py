@@ -1,19 +1,49 @@
 """Official Colab runtime proxy execution: region parsing, in-runtime watchdog, and staged app deployment."""
 
 import json
+import logging
 import re
+from datetime import UTC
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from colab_cli.runtime import ColabRuntime as CliRuntime
+from pydantic import ValidationError
 
 import launch_plan
-from models import Kind, StageName
+from models import Kind, Metrics, StageName
+
+_TOKEN_RE = re.compile(
+    r"(colab-runtime-proxy-token=|[?&]token=|X-Colab-Runtime-Proxy-Token\s*:\s*)[^&\s\"'\r\n]+",
+    re.I,
+)
+
+
+class _RedactProxyTokenFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:  # noqa: BLE001
+            return True
+        if _TOKEN_RE.search(msg):
+            record.msg = _TOKEN_RE.sub(r"\1[REDACTED]", msg)
+            record.args = ()
+        return True
+
+
+for _sdk_logger_name in ("jupyter_kernel_client", "websocket", "colab_cli"):
+    _sdk_logger = logging.getLogger(_sdk_logger_name)
+    _sdk_logger.addFilter(_RedactProxyTokenFilter())
+    if _sdk_logger_name == "jupyter_kernel_client":
+        _sdk_logger.setLevel(logging.CRITICAL)
 
 REGION_RE = re.compile(
     r"\b((?:us|europe|asia|australia|northamerica|southamerica|me|africa)-[a-z]+[0-9]+)\b"
 )
 WATCHDOG_SRC = (Path(__file__).resolve().parent / "watchdog.py").read_text(
+    encoding="utf8"
+)
+PROBE_SRC = (Path(__file__).resolve().parent / "runtime_probe.py").read_text(
     encoding="utf8"
 )
 WATCHDOG_SCRIPT = "/tmp/pilot-watchdog.py"
@@ -166,6 +196,55 @@ def probe_vram(executor: RuntimeExecutor, gpu: str) -> int | None:
     if not match or not re.search(pattern, match[1], re.I):
         return None
     return int(match[2]) or None
+
+
+def _metrics_code() -> str:
+    return (
+        PROBE_SRC
+        + "\nif __name__ != '__main__':\n"
+        + "    print(json.dumps(collect(), allow_nan=False))\n"
+    )
+
+
+def parse_metrics_output(output: str) -> Metrics | None:
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        raw = json.loads(lines[-1])
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    try:
+        metrics = Metrics.model_validate({**raw, "source": "operator_ssh"})
+    except ValidationError:
+        return None
+    if (
+        metrics.vram_total_mib is not None
+        and metrics.vram_used_mib is not None
+        and metrics.vram_used_mib > metrics.vram_total_mib
+    ):
+        return None
+    if metrics.sampled_at is not None:
+        try:
+            metrics.sampled_at = metrics.sampled_at.astimezone(UTC)
+        except (OverflowError, ValueError):
+            return None
+    return metrics
+
+
+def probe_metrics(executor: RuntimeExecutor) -> tuple[bool, Metrics | None]:
+    """Run a lightweight runtime probe over the official Jupyter proxy.
+
+    Executing a one-shot probe refreshes Colab's headless inactivity timer
+    without using /colab/ssh and collects live GPU/CPU/RAM/disk metrics.
+    """
+    ok, output = executor.run_python(_metrics_code(), timeout=20.0)
+    if not ok:
+        return False, None
+    parsed = parse_metrics_output(output)
+    return (parsed is not None), parsed
 
 
 def _install_code(kind: Kind) -> str | None:
