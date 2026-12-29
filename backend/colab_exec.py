@@ -1,6 +1,7 @@
 """Official Colab runtime proxy execution: region parsing, in-runtime watchdog, and staged app deployment."""
 
 import json
+import logging
 import re
 from datetime import UTC
 from pathlib import Path
@@ -11,6 +12,27 @@ from pydantic import ValidationError
 
 import launch_plan
 from models import Kind, Metrics, StageName
+
+_TOKEN_RE = re.compile(r"(colab-runtime-proxy-token=)[^&\s]+", re.I)
+
+
+class _RedactProxyTokenFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:  # noqa: BLE001
+            return True
+        if _TOKEN_RE.search(msg):
+            record.msg = _TOKEN_RE.sub(r"\1[REDACTED]", msg)
+            record.args = ()
+        return True
+
+
+for _sdk_logger_name in ("jupyter_kernel_client", "websocket", "colab_cli"):
+    _sdk_logger = logging.getLogger(_sdk_logger_name)
+    _sdk_logger.addFilter(_RedactProxyTokenFilter())
+    if _sdk_logger_name == "jupyter_kernel_client":
+        _sdk_logger.setLevel(logging.CRITICAL)
 
 REGION_RE = re.compile(
     r"\b((?:us|europe|asia|australia|northamerica|southamerica|me|africa)-[a-z]+[0-9]+)\b"
@@ -202,7 +224,10 @@ def parse_metrics_output(output: str) -> Metrics | None:
     ):
         return None
     if metrics.sampled_at is not None:
-        metrics.sampled_at = metrics.sampled_at.astimezone(UTC)
+        try:
+            metrics.sampled_at = metrics.sampled_at.astimezone(UTC)
+        except (OverflowError, ValueError):
+            return None
     return metrics
 
 
@@ -215,7 +240,8 @@ def probe_metrics(executor: RuntimeExecutor) -> tuple[bool, Metrics | None]:
     ok, output = executor.run_python(_metrics_code(), timeout=20.0)
     if not ok:
         return False, None
-    return True, parse_metrics_output(output)
+    parsed = parse_metrics_output(output)
+    return (parsed is not None), parsed
 
 
 def _install_code(kind: Kind) -> str | None:

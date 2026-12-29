@@ -269,45 +269,61 @@ class ColabRuntime:
                     store.transition(current, "session.updated", True)
                     return current
 
-    def _keepalive_probe_sync(self, session_id):
-        with self.db.transaction() as store:
-            session = store.get(Session, session_id, False)
-            owned = store.get(OwnedEndpoint, session_id, False)
-            at = now()
-            if (
-                not session
-                or not owned
-                or session.status != "active"
-                or not session.stop_at
-                or session.stop_at <= at
-                or (session.claim_by and session.claim_by <= at)
-                or deployments.running(store, session_id)
-            ):
-                return
-            task_id = owned.task_id
+    def _can_probe(self, store, session_id, expected_task_id, at):
+        session = store.get(Session, session_id, False)
+        owned = store.get(OwnedEndpoint, session_id, False)
+        return (
+            session is not None
+            and owned is not None
+            and owned.task_id == expected_task_id
+            and session.status == "active"
+            and session.watchdog == "armed"
+            and session.stop_at is not None
+            and session.stop_at > at
+            and (session.claim_by is None or session.claim_by > at)
+            and not deployments.running(store, session_id)
+            and not self._release_lock.locked()
+        )
+
+    def _keepalive_probe_sync(self, session_id, expected_task_id):
+        if not self._lease_lock.acquire(blocking=False):
+            return
         try:
-            executor = self._executor(session_id)
-            ok, metrics = colab_exec.probe_metrics(executor)
-        except Exception:  # noqa: BLE001 - transient probe failure must never release session
-            ok, metrics = False, None
-        with self.db.transaction(True) as store:
-            current = store.get(Session, session_id, False)
-            fresh = store.get(OwnedEndpoint, session_id, False)
-            at = now()
-            if (
-                not current
-                or not fresh
-                or fresh.task_id != task_id
-                or current.status != "active"
-            ):
-                return
-            fresh.next_probe_at = add(
-                at, KEEPALIVE_INTERVAL_SECONDS if ok else KEEPALIVE_RETRY_SECONDS
-            )
-            store.save(fresh)
-            if metrics is not None and current.stop_at and current.stop_at > at:
-                current.metrics = metrics
-                store.transition(current, "session.updated", True)
+            with self.db.transaction() as store:
+                if not self._can_probe(store, session_id, expected_task_id, now()):
+                    return
+            try:
+                executor = self._executor(session_id)
+            except Exception:  # noqa: BLE001 - transient proxy failure must never release session
+                ok, metrics = False, None
+            else:
+                with self.db.transaction() as store:
+                    if not self._can_probe(store, session_id, expected_task_id, now()):
+                        return
+                try:
+                    ok, metrics = colab_exec.probe_metrics(executor)
+                except Exception:  # noqa: BLE001 - transient probe failure must never release session
+                    ok, metrics = False, None
+            with self.db.transaction(True) as store:
+                current = store.get(Session, session_id, False)
+                fresh = store.get(OwnedEndpoint, session_id, False)
+                at = now()
+                if (
+                    not current
+                    or not fresh
+                    or fresh.task_id != expected_task_id
+                    or current.status != "active"
+                ):
+                    return
+                fresh.next_probe_at = add(
+                    at, KEEPALIVE_INTERVAL_SECONDS if ok else KEEPALIVE_RETRY_SECONDS
+                )
+                store.save(fresh)
+                if metrics is not None and current.stop_at and current.stop_at > at:
+                    current.metrics = metrics
+                    store.transition(current, "session.updated", True)
+        finally:
+            self._lease_lock.release()
 
     def _create_deployment(
         self, store, session_id, template_id, config=None, automatic=False
@@ -997,7 +1013,7 @@ class ColabRuntime:
             return
         remote_item = next((i for i in inventory if i.id == session.id), None)
         need_watchdog = False
-        need_probe = False
+        probe_task_id = None
         pending_dep_id = None
         with self.db.transaction(True) as store:
             current = store.get(Session, session.id, False)
@@ -1036,9 +1052,10 @@ class ColabRuntime:
             running_dep = deployments.running(store, current.id)
             if running_dep and running_dep.id not in self._deploy_tasks:
                 pending_dep_id = running_dep.id
-            need_probe = (
+            if (
                 not should_release
                 and current.status == "active"
+                and current.watchdog == "armed"
                 and current.stop_at is not None
                 and current.stop_at > at
                 and (current.claim_by is None or current.claim_by > at)
@@ -1046,7 +1063,8 @@ class ColabRuntime:
                 and not running_dep
                 and current.id not in self._probe_tasks
                 and (owned.next_probe_at is None or owned.next_probe_at <= at)
-            )
+            ):
+                probe_task_id = owned.task_id
             store.save(current, True)
             deadline = min(current.stop_at, current.claim_by or current.stop_at)
             if not should_release and deadline <= at + timedelta(minutes=5):
@@ -1077,16 +1095,16 @@ class ColabRuntime:
                     self._deploy_tasks.discard(did)
 
             asyncio.create_task(_run(pending_dep_id))
-        if need_probe:
+        if probe_task_id:
             self._probe_tasks.add(session.id)
 
-            async def _run_probe(sid):
+            async def _run_probe(sid, tid):
                 try:
-                    await asyncio.to_thread(self._keepalive_probe_sync, sid)
+                    await asyncio.to_thread(self._keepalive_probe_sync, sid, tid)
                 finally:
                     self._probe_tasks.discard(sid)
 
-            asyncio.create_task(_run_probe(session.id))
+            asyncio.create_task(_run_probe(session.id, probe_task_id))
 
     async def _dispatch_task(self, task):
         try:

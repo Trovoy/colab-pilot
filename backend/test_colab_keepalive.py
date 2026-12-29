@@ -215,3 +215,114 @@ def test_keepalive_never_runs_for_unclaimed_or_expired_sessions(tmp_path, monkey
         asyncio.run(_tick_and_drain(runtime))
         assert probe_calls == 0
         assert c.get("/api/v1/dashboard").json()["session"] is None
+
+
+def test_parse_metrics_handles_overflow_timestamp_and_invalid_output_backs_off(
+    tmp_path, monkeypatch
+):
+    extreme_ts = json.dumps(
+        {
+            "gpu_name": "G4",
+            "vram_total_mib": 97887,
+            "vram_used_mib": 100,
+            "gpu_percent": 1.0,
+            "cpu_percent": 1.0,
+            "memory_percent": 1.0,
+            "disk_percent": 1.0,
+            "sampled_at": "9999-12-31T23:59:59-12:00",
+        }
+    )
+    assert colab_exec.parse_metrics_output(extreme_ts) is None
+
+    fake_live_google(monkeypatch)
+
+    def execute(self, code, **kwargs):
+        if "WATCHDOG_ARMED" in code:
+            return True, "WATCHDOG_ARMED"
+        if "WATCHDOG_RENEWED" in code:
+            return True, "WATCHDOG_RENEWED"
+        if "gpu_snapshot" in code:
+            return True, "not-valid-json"
+        raise AssertionError("Unexpected kernel call")
+
+    monkeypatch.setattr(cr.colab_exec.RuntimeExecutor, "run_python", execute)
+
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        account_id = authorize(c)
+        policy = {"priority": [{"gpu": "T4", "min_vram_mib": 0}], "min_vram_mib": 0}
+        send(c, TASK, {"account_id": account_id, "policy": policy})
+        asyncio.run(_tick_and_drain(runtime))
+        sid = c.get("/api/v1/dashboard").json()["session"]["id"]
+        send(c, f"/api/v1/sessions/{sid}/claim")
+
+        with runtime.db.transaction(True) as store:
+            owned = store.get(cr.OwnedEndpoint, sid)
+            owned.next_probe_at = now() - timedelta(seconds=1)
+            store.save(owned)
+
+        asyncio.run(_tick_and_drain(runtime))
+        with runtime.db.transaction() as store:
+            owned = store.get(cr.OwnedEndpoint, sid)
+            assert (
+                now() + timedelta(seconds=30)
+                < owned.next_probe_at
+                < now() + timedelta(seconds=90)
+            )
+
+
+def test_sdk_logger_redacts_proxy_token_and_recheck_aborts_on_releasing(
+    tmp_path, monkeypatch, caplog
+):
+    import logging
+
+    logger = logging.getLogger("websocket")
+    with caplog.at_level(logging.ERROR, logger="websocket"):
+        logger.error(
+            "failed wss://x.colab.dev/api?colab-runtime-proxy-token=super-secret-123&a=1"
+        )
+    assert any("[REDACTED]" in rec.getMessage() for rec in caplog.records)
+    assert all("super-secret-123" not in rec.getMessage() for rec in caplog.records)
+
+    fake_live_google(monkeypatch)
+    probe_calls = 0
+
+    def execute(self, code, **kwargs):
+        nonlocal probe_calls
+        if "WATCHDOG_ARMED" in code:
+            return True, "WATCHDOG_ARMED"
+        if "WATCHDOG_RENEWED" in code:
+            return True, "WATCHDOG_RENEWED"
+        if "gpu_snapshot" in code:
+            probe_calls += 1
+            return True, _sample_probe_json()
+        raise AssertionError("Unexpected kernel call")
+
+    monkeypatch.setattr(cr.colab_exec.RuntimeExecutor, "run_python", execute)
+
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        runtime = c.app.state.bot.access.runtime
+        account_id = authorize(c)
+        policy = {"priority": [{"gpu": "T4", "min_vram_mib": 0}], "min_vram_mib": 0}
+        send(c, TASK, {"account_id": account_id, "policy": policy})
+        asyncio.run(_tick_and_drain(runtime))
+        sid = c.get("/api/v1/dashboard").json()["session"]["id"]
+        send(c, f"/api/v1/sessions/{sid}/claim")
+
+        with runtime.db.transaction() as store:
+            tid = store.get(cr.OwnedEndpoint, sid).task_id
+
+        orig_exec = runtime._executor
+
+        def racing_executor(session_id):
+            ex = orig_exec(session_id)
+            # Simulate session transitioning to releasing while _executor() ran.
+            with runtime.db.transaction(True) as store:
+                sess = store.get(cr.Session, session_id)
+                sess.status = "releasing"
+                store.save(sess, True)
+            return ex
+
+        monkeypatch.setattr(runtime, "_executor", racing_executor)
+        runtime._keepalive_probe_sync(sid, tid)
+        assert probe_calls == 0
