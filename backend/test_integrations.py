@@ -215,8 +215,14 @@ def test_telegram(tmp_path, monkeypatch):
             service.process(message(6, "", callback="claim:" + id))[0]
             == "[MOCK] active"
         )
-        assert service.process(message(7, "/extend 5"))[0] == "[MOCK] active"
-        assert service.process(message(8, "/stop"))[0] == "[MOCK] released"
+        import telegram_bot
+
+        assert (
+            service.process(message(7, "/extend 5"))[0]
+            == "[MOCK] " + telegram_bot.EXTEND_FIXED_HINT
+        )
+        assert service.process(message(8, "/extend 10"))[0] == "[MOCK] active"
+        assert service.process(message(9, "/stop"))[0] == "[MOCK] released"
 
 
 def test_real_libraries_with_fake_transport(tmp_path, monkeypatch, caplog):

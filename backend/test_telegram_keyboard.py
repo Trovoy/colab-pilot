@@ -245,3 +245,136 @@ def test_a100_40g_and_80g_buttons_commands_and_daily(tmp_path, monkeypatch):
 
         bad_daily, _ = service.process(message(8, "/daily 09:00-23:00 g4 40g"))
         assert "用法：" in bad_daily
+
+
+def test_live_status_shows_cross_day_expiry_and_unclaimed_deadline(
+    tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        authorize(c)
+        service = _enable(c)
+        runtime = c.app.state.bot.access.runtime
+        service.process(message(1, "🎯 抢 G4"))
+        asyncio.run(runtime.tick())
+
+        # Fixed clock: 2027-01-02 09:18:20Z (17:18 Taipei); stop_at = 2027-01-02 16:03:20Z (01-03 00:03 Taipei)
+        fixed_now = datetime(2027, 1, 2, 9, 18, 20, tzinfo=UTC)
+        claim_by = datetime(2027, 1, 2, 9, 28, 20, tzinfo=UTC)
+        stop_at = datetime(2027, 1, 2, 16, 3, 20, tzinfo=UTC)
+        monkeypatch.setattr(telegram_bot, "now", lambda: fixed_now)
+
+        def timed_msg(uid, text):
+            upd = message(uid, text)
+            return upd.model_copy(
+                update={"message": upd.message.model_copy(update={"date": fixed_now})}
+            )
+
+        with c.app.state.db.transaction(True) as store:
+            sess = store.active(telegram_bot.Session)
+            sess.claim_by = claim_by
+            sess.stop_at = stop_at
+            sess.watchdog = "failed"
+            store.save(sess, True)
+
+        # Unclaimed session shows both claim_by and stop_at with cross-day date + timezone + watchdog warning.
+        status_unclaimed, _ = service.process(timed_msg(2, "/status"))
+        assert "接管截止" in status_unclaimed
+        assert "01-02 17:28" in status_unclaimed
+        assert "剩余 10m" in status_unclaimed
+        assert "到期时间" in status_unclaimed
+        assert "01-03 00:03" in status_unclaimed
+        assert "台北时间 · 剩余 6h 45m" in status_unclaimed
+        assert "看门狗未确认更新" in status_unclaimed
+
+        # Active session shows stop_at + remaining duration on both /status and /balance.
+        with c.app.state.db.transaction(True) as store:
+            sess = store.active(telegram_bot.Session)
+            sess.status = "active"
+            sess.claim_by = None
+            sess.watchdog = "armed"
+            store.save(sess, True)
+
+        for uid, cmd in ((3, "/status"), (4, "/balance")):
+            card, _ = service.process(timed_msg(uid, cmd))
+            assert "接管截止" not in card
+            assert (
+                "⏰ <b>到期时间</b>：<code>01-03 00:03</code>（台北时间 · 剩余 6h 45m）"
+                in card
+            )
+            assert "看门狗未确认更新" not in card
+
+
+def test_live_extend_is_fixed_10_minutes_and_shows_full_date_and_tz(
+    tmp_path, monkeypatch
+):
+    from datetime import timedelta
+
+    fake_live_google(monkeypatch)
+    with live_alloc_client(tmp_path, monkeypatch) as c:
+        authorize(c)
+        service = _enable(c)
+        runtime = c.app.state.bot.access.runtime
+        service.process(message(1, "🎯 抢 G4"))
+        asyncio.run(runtime.tick())
+
+        with c.app.state.db.transaction() as store:
+            sid = store.active(telegram_bot.Session).id
+
+        # Claim session first; verify full date + tz in claim reply.
+        claim_text, _ = service.process(message(2, "", callback=f"claim:{sid}"))
+        assert "到期时间" in claim_text
+        assert "台北时间" in claim_text
+
+        with c.app.state.db.transaction() as store:
+            before_stop = store.active(telegram_bot.Session).stop_at
+
+        # Invalid custom durations must be rejected without calling manage().
+        called = []
+        orig_manage = runtime.manage
+
+        def spy_manage(*args, **kwargs):
+            called.append(args)
+            return orig_manage(*args, **kwargs)
+
+        monkeypatch.setattr(runtime, "manage", spy_manage)
+
+        for uid, bad in (
+            (3, "/extend 30"),
+            (4, "/extend 60"),
+            (5, "/extend abc"),
+            (6, "/extend 5"),
+        ):
+            reply, markup = service.process(message(uid, bad))
+            assert reply == telegram_bot.EXTEND_FIXED_HINT
+            assert markup is None
+        assert called == []
+
+        with c.app.state.db.transaction() as store:
+            assert store.active(telegram_bot.Session).stop_at == before_stop
+
+        # /extend, /extend 10, quick button, and inline callback all extend by exactly 10 minutes.
+        expected = before_stop
+        for uid, upd in (
+            (7, message(7, "/extend")),
+            (8, message(8, "/extend 10")),
+            (9, message(9, "⏱ 延长10分")),
+            (10, message(10, "", callback=f"extend:{sid}")),
+        ):
+            reply, _ = service.process(upd)
+            expected = expected + timedelta(minutes=10)
+            with c.app.state.db.transaction() as store:
+                actual = store.active(telegram_bot.Session).stop_at
+            assert actual == expected
+            expected_str = actual.astimezone(
+                telegram_bot.configured_timezone()[0]
+            ).strftime("%m-%d %H:%M")
+            assert f"<code>{expected_str}</code>" in reply
+            assert "台北时间" in reply
+        assert len(called) == 4
+        assert "固定延长" in telegram_bot.COMMANDS
+        assert "固定延长" in telegram_bot.COLAB_LIVE_COMMANDS
+        extend_cmd = next(c for c in telegram_bot.BOT_MENU if c.command == "extend")
+        assert "固定延长" in extend_cmd.description

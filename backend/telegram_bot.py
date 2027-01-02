@@ -54,7 +54,7 @@ COMMANDS = (
     "/daily - 查看或设置每日自动开抢时段（如 /daily 02:00-08:00）\n"
     "/a100 6h · /auto 08:00 · /wait 3h · /wait 21:30（{tz}）\n"
     "/cancel - 取消排队中的申请\n"
-    "/extend 10 - 延长运行时间（分钟）\n"
+    "/extend - 固定延长运行时间 10 分钟\n"
     "/stop - 释放当前实例\n"
     "/deploy - 部署默认模板\n"
     "/logs - 查看最近日志"
@@ -75,7 +75,7 @@ COLAB_LIVE_COMMANDS = (
     "• /wait 21:30 — 改到下一次 21:30（{tz}）\n"
     "• /cancel — 取消当前排队\n\n"
     "<b>🖥 实例控制</b>\n"
-    "• /extend <code>10</code> — 延长运行时间（分钟）\n"
+    "• /extend — 固定延长运行时间 10 分钟\n"
     "• /stop — 立即释放并停止计费"
 )
 
@@ -135,7 +135,7 @@ BOT_MENU = [
         command="wait", description="修改排队截止时间，例如 /wait 3h 或 /wait 08:00"
     ),
     BotCommand(command="cancel", description="取消排队中的 GPU 申请"),
-    BotCommand(command="extend", description="延长运行时间（默认 10 分钟）"),
+    BotCommand(command="extend", description="固定延长运行时间 10 分钟"),
     BotCommand(command="stop", description="立即释放当前实例"),
     BotCommand(command="deploy", description="部署默认应用模板"),
     BotCommand(command="logs", description="查看最近日志"),
@@ -456,6 +456,51 @@ def wait_hint():
 
 WAIT_ACTIONS = {"wait", "wait1", "wait3", "wait_custom"}
 QUEUE_STATES = {"queued", "waiting", "paused"}
+FIXED_EXTEND_MINUTES = 10
+EXTEND_FIXED_HINT = "⚠️ Bot 每次仅支持固定延长 10 分钟，请直接发送 /extend 或点击按钮"
+
+
+def parse_fixed_extend_minutes(arg: str) -> int | None:
+    text = (arg or "").strip()
+    if text in ("", str(FIXED_EXTEND_MINUTES)):
+        return FIXED_EXTEND_MINUTES
+    return None
+
+
+def format_local_moment(dt) -> tuple[str, str]:
+    tz, tz_label = configured_timezone()
+    return dt.astimezone(tz).strftime("%m-%d %H:%M"), tz_label
+
+
+def format_remaining(dt, at=None) -> str:
+    delta = int((dt - (at or now())).total_seconds())
+    if delta <= 0:
+        return "即将到期"
+    minutes = ceil(delta / 60)
+    hours, rem_min = divmod(minutes, 60)
+    if hours and rem_min:
+        return f"剩余 {hours}h {rem_min}m"
+    if hours:
+        return f"剩余 {hours}h"
+    return f"剩余 {rem_min}m"
+
+
+def format_session_expiry_lines(session: Session, at=None) -> list[str]:
+    at = at or now()
+    lines = []
+    if session.status == "unclaimed" and session.claim_by:
+        claim_t, tz_label = format_local_moment(session.claim_by)
+        lines.append(
+            f"⏳ <b>接管截止</b>：<code>{claim_t}</code>（{html.escape(tz_label)} · {format_remaining(session.claim_by, at)}）"
+        )
+    if session.stop_at:
+        stop_t, tz_label = format_local_moment(session.stop_at)
+        lines.append(
+            f"⏰ <b>到期时间</b>：<code>{stop_t}</code>（{html.escape(tz_label)} · {format_remaining(session.stop_at, at)}）"
+        )
+    if session.watchdog == "failed":
+        lines.append("⚠️ 实例内看门狗未确认更新，可能仍按原时间释放。")
+    return lines
 
 
 def deadline_text(task):
@@ -775,9 +820,16 @@ def mock_command(store, action, arg, target):
         return "\n".join(
             f"{log.at.isoformat()} {log.message}" for log in store.all(Log)[:8]
         ) or "-", None
-    if session and action in ("claim", "extend", "stop"):
-        body = Extend(minutes=arg or 10) if action == "extend" else None
-        result = rt.manage(store, session.id, action, body)
+    if action == "extend":
+        minutes = parse_fixed_extend_minutes(arg)
+        if minutes is None:
+            return EXTEND_FIXED_HINT, None
+        if not session:
+            raise Problem("invalid_request", 422)
+        result = rt.manage(store, session.id, action, Extend(minutes=minutes))
+        return result.status, buttons(result)
+    if session and action in ("claim", "stop"):
+        result = rt.manage(store, session.id, action, None)
         return result.status, buttons(result) if action != "stop" else None
     if session and action == "deploy":
         item = next((t for t in store.all(Template) if t.is_default), None)
@@ -999,14 +1051,20 @@ class TelegramService:
                     task_line += (
                         f" · 截止 {deadline_text(task)}（{configured_timezone()[1]}）"
                     )
-                card = (
-                    "📊 <b>Colab Pilot · 实时概览</b>\n\n"
-                    f"💰 <b>剩余额度</b>：<code>{account.balance_cu:.2f} CU</code>\n"
-                    f"🔥 <b>消耗速率</b>：<code>{rate_val}</code>\n"
-                    f"📋 <b>调度任务</b>：{task_line}\n"
-                    f"🖥 <b>运行实例</b>：{sess_line}\n"
+                lines = [
+                    "📊 <b>Colab Pilot · 实时概览</b>",
+                    "",
+                    f"💰 <b>剩余额度</b>：<code>{account.balance_cu:.2f} CU</code>",
+                    f"🔥 <b>消耗速率</b>：<code>{rate_val}</code>",
+                    f"📋 <b>调度任务</b>：{task_line}",
+                    f"🖥 <b>运行实例</b>：{sess_line}",
+                ]
+                if session:
+                    lines.extend(format_session_expiry_lines(session))
+                lines.append(
                     f"🗓 <b>每日开抢</b>：{html.escape(format_daily_summary(daily_view))}"
                 )
+                card = "\n".join(lines)
                 return card, buttons(session, allow_deploy=False)
             if action in SCHEDULE_COMMANDS:
                 vram_floor, wait_arg = split_schedule_arg(action, arg)
@@ -1041,8 +1099,14 @@ class TelegramService:
                     "cancel",
                 )
                 return f"🛑 <b>任务状态</b>：{zh_state(done.status)}", None
+            if action == "extend":
+                minutes = parse_fixed_extend_minutes(arg)
+                if minutes is None:
+                    return EXTEND_FIXED_HINT, None
             if session and action in ("claim", "extend", "stop"):
-                body = Extend(minutes=arg or 10) if action == "extend" else None
+                body = (
+                    Extend(minutes=FIXED_EXTEND_MINUTES) if action == "extend" else None
+                )
                 res = self.access.runtime.manage(
                     tg_request(f"/api/v1/sessions/{session.id}/{action}"),
                     session.id,
@@ -1050,13 +1114,10 @@ class TelegramService:
                     body,
                 )
                 extra = ""
-                if res.stop_at and action != "stop":
-                    stop_t = res.stop_at.astimezone(configured_timezone()[0]).strftime(
-                        "%H:%M"
-                    )
-                    extra = f"\n⏰ 自动停止时间：<code>{stop_t}</code>"
-                    if res.watchdog == "failed":
-                        extra += "\n⚠️ 实例内看门狗未确认更新，可能仍按原时间释放。"
+                if action != "stop":
+                    expiry_lines = format_session_expiry_lines(res)
+                    if expiry_lines:
+                        extra = "\n" + "\n".join(expiry_lines)
                 icon = "🛑" if action == "stop" else "✅"
                 return (
                     f"{icon} <b>实例状态</b>：{zh_state(res.status)}{extra}",
